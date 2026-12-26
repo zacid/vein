@@ -37,6 +37,7 @@ On macOS, use Cmd in place of Ctrl.
 You need Blood 0.0.23 and Clang.
 
 ```sh
+blood pkg fetch
 blood test
 blood build -o vein        # on Windows: blood build -o vein.exe
 ```

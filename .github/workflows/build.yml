@@ -45,6 +45,7 @@ jobs:
         run: |
           sh tools/get-wgpu.sh "$RUNNER_TEMP/wgpu"
           echo "BLOOD_CC=$RUNNER_TEMP/wgpu/wgpu-cc" >> "$GITHUB_ENV"
+      - run: blood pkg fetch
       - run: blood check --all-errors
       - run: blood test --all-errors
       - run: blood build -o vein
@@ -70,6 +71,7 @@ jobs:
           curl -fsSL --retry 3 -o "$RUNNER_TEMP/install.sh" "https://raw.githubusercontent.com/anomalyco/blood/$BLOOD_COMMIT/tools/install/install.sh"
           sh "$RUNNER_TEMP/install.sh" --version "$BLOOD_VERSION"
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - run: blood pkg fetch
       - run: blood check --all-errors
       - run: blood test --all-errors
       - run: blood build -o vein
@@ -97,6 +99,7 @@ jobs:
           curl.exe -fsSL --retry 3 -o "$env:RUNNER_TEMP/install.ps1" "https://raw.githubusercontent.com/anomalyco/blood/$env:BLOOD_COMMIT/tools/install/install.ps1"
           & "$env:RUNNER_TEMP/install.ps1" -Version $env:BLOOD_VERSION -NoPathUpdate
           "$env:LOCALAPPDATA\Programs\Blood\bin" >> $env:GITHUB_PATH
+      - run: blood pkg fetch
       - run: blood check --all-errors
       - run: blood test --all-errors
       - run: blood build -o vein.exe
