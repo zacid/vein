@@ -1,0 +1,820 @@
+/// What the app knows and how it changes. Nothing here touches the disk, network or clipboard:
+/// `update` queues an `Fx` and `main` carries it out, so tests can check every action.
+namespace vein
+
+@derive(Copy, Eq, Show)
+pub enum Menu { None, Method, Environment }
+
+@derive(Copy, Eq, Show)
+pub enum Dialog { None, Variables, Folder(u64), Move(u64), Cookies, Import }
+
+@derive(Copy, Eq, Show)
+pub enum Table { Params, Headers, Form, Saves, Vars, FolderVars }
+
+@derive(Eq, Show)
+pub enum Cell { Name(str), Value(str), Toggle, Secret, Remove }
+
+@derive(Copy, Eq, Show)
+pub enum Pane { Body, Reply }
+
+@derive(Eq, Show)
+pub enum AuthEdit { Kind(u64), Token(str), User(str), Password(str), KeyName(str), InQuery(bool) }
+
+/// Scrolling of the sidebar, in rows.
+@derive(Copy, Eq, Show)
+pub enum SideEvent { Wheel(f32), Bar { at: f32, start: bool }, Release }
+
+@derive(Eq, Show)
+pub enum Msg {
+    Resized { w: f32, h: f32, focused: bool }
+    Poll
+    SaveNow
+    Select(u64)
+    Fold(u64)
+    Side(SideEvent)
+    /// In this folder, or in the open request's folder for `0`.
+    NewRequest(u64)
+    NewFolder(u64)
+    Duplicate
+    Delete
+    DeleteFolder
+    Shift(bool)
+    Filter(str)
+    RenameRequest(str)
+    RenameFolder(str)
+    Url(str)
+    OpenMenu(Menu)
+    /// Shows the secret values until the user opens something else.
+    Reveal
+    PickMethod(u64)
+    PickEnvironment(u64)
+    Tab(u64)
+    ReplyTab(u64)
+    /// Changes the auth of a folder, or of the open request for `0`.
+    Auth { folder: u64, edit: AuthEdit }
+    PickBody(u64)
+    Tidy
+    Row { table: Table, at: u64, cell: Cell }
+    Edit { pane: Pane, ev: AreaEvent }
+    Pasted(str)
+    Send
+    Cancel
+    CopyReply
+    CopyCurl
+    Open(Dialog)
+    MoveTo(u64)
+    NewEnvironment
+    RenameEnvironment(str)
+    DeleteEnvironment
+    DropSaved(u64)
+    DropCookie(u64)
+    ClearCookies
+    Search(str)
+    SearchNext(bool)
+    FocusSearch
+    OpenPast(u64)
+    GotPast { id: u64, text: str }
+    ClearHistory
+    ImportPath(str)
+    ImportFile
+    ImportPick(str)
+    /// Opens a folder in the file list, or the first one for `""`.
+    Browse(str)
+    GotDir { dir: str, entries: Vec<Entry> }
+    PasteImport
+    GotImport(str)
+    ImportFailed(str)
+    Theme
+    FocusUrl
+    Dismiss
+}
+
+/// Work for `main`.
+pub enum Fx {
+    Send(Job)
+    Copy(str)
+    Paste
+    PasteImport
+    Look(str)
+    ReadFile(str)
+    FocusUrl
+    FocusSearch
+    WritePast { id: u64, text: str }
+    /// `quiet` when the user did not ask for it.
+    ReadPast { id: u64, quiet: bool }
+    DropPast(Vec<u64>)
+}
+
+/// A request on its way. `env` is the environment it was sent with.
+pub struct Flight { pub job: u64, pub request: u64, pub start_ns: u64, pub env: str, pub saves: Vec<Pair> }
+
+pub struct State {
+    pub ws: Workspace
+    pub current: u64 = 0
+    pub tab: u64 = 0
+    pub reply_tab: u64 = 0
+    pub body: Area = Area {}
+    pub reply: Area = Area { read_only: true }
+    pub filter: str = ""
+    pub side: Scroller = Scroller {}
+    pub menu: Menu = .None
+    pub dialog: Dialog = .None
+    pub confirm: bool = false
+    pub note: str = ""
+    pub flights: Vec<Flight> = []
+    /// The last reply of each request. The reply from the history that is open has the key `PAST`.
+    pub replies: Map<u64, Reply> = Map.new()
+    /// The open entry of the history, or `0` for the last reply.
+    pub past: u64 = 0
+    pub history: History = History {}
+    /// Text to find in the reply, or a JSONPath when it starts with `$`.
+    pub search: str = ""
+    pub search_note: str = ""
+    pub saved: Vec<Saved> = []
+    pub cookies: Vec<Cookie> = []
+    pub import_path: str = ""
+    pub import_dir: str = ""
+    pub import_list: Vec<Entry> = []
+    /// What the last import did. The first line is the result.
+    pub import_report: Vec<str> = []
+    pub next_job: u64 = 1
+    pub fx: Vec<Fx> = []
+    pub dirty: bool = false
+    pub w: f32 = 1180.0
+    pub h: f32 = 740.0
+    pub focused: bool = true
+    /// Whether secret values show as plain text.
+    pub reveal: bool = false
+    /// The time and a random number. `main` sets them before each message, so tests can too.
+    pub wall_ns: i64 = 0
+    pub seed: u64 = 0
+    /// The time of the last message, to show how long a request takes.
+    pub now_ns: u64 = 0
+}
+
+pub const PAST: u64 = 0xffff_ffff_ffff_ffff
+
+// Sizes the view and `update` share, in points.
+pub const SIDE: f32 = 250.0
+pub const GAP: f32 = 14.0
+pub const HEAD: f32 = 52.0
+pub const LINE: f32 = 18.0
+pub const MONO: f32 = 12.5
+pub const SIDE_ROW: f32 = 29.0
+/// Room above an area in its pane: the bar, the tabs and the gaps.
+pub const ABOVE: f32 = 116.0
+/// Everything in the sidebar around its list.
+pub const SIDE_REST: f32 = 146.0
+
+/// A list that only draws the rows in view.
+@derive(Copy, Eq, Show)
+pub struct Scroller { pub top: u64 = 0, priv wheel: f32 = 0.0, pub dragging: bool = false }
+
+pub fn Scroller.clamp(mut s: Scroller, rows: u64, view: u64) { s.top = std.num.min(s.top, if rows > view { rows - view } else { 0 }) }
+
+priv fn Scroller.handle(mut s: Scroller, ev: SideEvent, rows: u64, view: u64) {
+    match ev {
+        .Wheel(by) => {
+            let sum = s.wheel + by
+            let whole = std.f32.floor(sum)
+            s.wheel = sum - whole
+            let want = s.top.to_i64() + whole.to_i64()
+            s.top = if want < 0 { 0 } else { want.to_u64() }
+        }
+        .Bar { at, start } => {
+            if start { s.dragging = true }
+            if s.dragging && rows > view { s.top = std.f32.round(std.num.clamp(at, 0.0, 1.0) * (rows - view).to_f32()).to_u64() }
+        }
+        .Release => s.dragging = false
+    }
+    s.clamp(rows, view)
+}
+
+/// Scrolls just enough to show `row`.
+priv fn Scroller.reveal(mut s: Scroller, row: u64, view: u64) {
+    if row < s.top { s.top = row } else if row >= s.top + view { s.top = row + 1 - view }
+}
+
+pub fn State.new(move ws: Workspace) -> State {
+    let id = ws.first()
+    let s = State { ws: move ws }
+    s.open(id)
+    s.fit()
+    s
+}
+
+pub fn State.pane_w(s: State) -> f32 { (s.w - SIDE - GAP * 3.0) / 2.0 }
+/// Height for the content under the tabs.
+pub fn State.content_h(s: State) -> f32 { std.num.max(s.h - HEAD - ABOVE - GAP, 100.0) }
+/// The body editor gives up a row of buttons.
+pub fn State.body_h(s: State) -> f32 { s.content_h() - 42.0 }
+/// The reply gives up its search row, and a line when there is something to say.
+pub fn State.reply_h(s: State) -> f32 { if s.reply_note().is_empty() { s.content_h() - 42.0 } else { s.content_h() - 66.0 } }
+pub fn State.side_view(s: State) -> u64 { std.num.max(((s.h - SIDE_REST) / SIDE_ROW).to_u64(), 1) }
+
+/// The line above the reply: why a search failed, or what the reply itself has to say.
+pub fn State.reply_note(s: State) -> str {
+    if !s.search_note.is_empty() { return s.search_note.clone() }
+    if s.shown_reply() is .Some(r) {
+        if r.note.is_empty() && r.error.is_empty() && r.text.is_empty() { "The response has no body." } else { r.note.clone() }
+    } else { "" }
+}
+
+/// The address that Send uses, for show, or what is wrong with it. Secret values stay hidden.
+pub fn State.preview(s: State) -> Result<str, str> {
+    let .Some(r) = s.request() else { return .Ok("") }
+    if r.url.trim().is_empty() || is_curl(r.url) { return .Ok("") }
+    let own = r.auth.clone()
+    r.auth = s.ws.auth_for(r.folder, own)
+    if !r.auth.token.is_empty() { r.auth.token = "hidden" }
+    let sc = s.scope(r.folder)
+    // The same random values each time, so the line does not flicker.
+    sc.seed = 0
+    for i in 0..sc.vars.len() { if sc.vars[i].secret { sc.vars[i].value = "hidden" } }
+    match try full_url(r, mut sc) {
+        .Ok(url) => .Ok(url.clone())
+        .Err(e) => .Err(e.why.clone())
+    }
+}
+
+/// How old the reply on screen is, in seconds.
+pub fn State.reply_age(s: State) -> i64 {
+    let sent = s.history.of(s.current)
+    for i in sent { if s.past == 0 || s.history.items[i].id == s.past { return s.wall_ns / 1_000_000_000 - s.history.items[i].at } }
+    0
+}
+
+/// Sizes both text areas for the window. A cell is at most 0.6 em wide in the fonts we use.
+pub fn State.fit(mut s: State) {
+    let cols = ((s.pane_w() - 34.0) / (MONO * 0.6)).to_u64()
+    s.body.resize(cols, ((s.body_h() - 16.0) / LINE).to_u64())
+    s.reply.resize(cols, ((s.reply_h() - 16.0) / LINE).to_u64())
+    s.side.clamp(s.side_rows().len(), s.side_view())
+}
+
+pub fn State.side_rows(s: State) -> Vec<SideRow> { s.ws.rows(false, s.filter.trim()) }
+
+pub fn State.request(s: State) -> Option<Request> {
+    let .Some(at) = s.ws.find(s.current) else { return .None }
+    .Some(s.ws.requests[at].clone())
+}
+
+/// The reply on screen: the last one, or the one that the user opened from the history.
+pub fn State.shown_reply(s: State) -> Option<view Reply> from { s } { s.replies.get_view(if s.past == 0 { s.current } else { PAST }) }
+
+pub fn State.flight(s: State) -> Option<Flight> {
+    for f in s.flights { if f.request == s.current { return .Some(f.clone()) } }
+    .None
+}
+
+/// The folder of the open request, or the first collection.
+pub fn State.home(s: State) -> u64 {
+    if s.ws.find(s.current) is .Some(i) { return s.ws.requests[i].folder }
+    for row in s.ws.rows(true, "") { if row.folder { return row.id } }
+    0
+}
+
+/// What `{{name}}` means for the open request.
+pub fn State.scope(s: State, folder: u64) -> Scope {
+    Scope { saved: s.ws.saved_now(s.saved), vars: s.ws.vars(folder), wall_ns: s.wall_ns, seed: s.seed }
+}
+
+/// What to keep on this computer beside the workspace.
+pub fn State.extra(s: State) -> Extra { Extra { current: s.current, saved: s.saved.clone(), cookies: s.cookies.clone(), w: s.w, h: s.h } }
+
+/// Shows request `id` and its last reply.
+pub fn State.open(mut s: State, id: u64) {
+    s.current = id
+    s.confirm = false
+    s.reveal = false
+    s.past = 0
+    let _ = s.replies.remove(PAST)
+    // A path fits one reply. A text can be useful in the next one too.
+    if s.search.trim().starts_with("$$") { s.search = "" }
+    if s.request() is .Some(r) { s.body.set(r.body, r.body_kind is .Json) } else { s.body.set("", false) }
+    s.show_reply()
+    s.remember()
+}
+
+/// Brings the last reply back from the history, such as after a restart.
+priv fn State.remember(mut s: State) {
+    if s.replies.contains(s.current) { return }
+    let sent = s.history.of(s.current)
+    if !sent.is_empty() { s.fx.push(.ReadPast { id: s.history.items[sent[0]].id, quiet: true }) }
+}
+
+/// Opens the folders around `id` and scrolls the sidebar to it.
+priv fn State.reveal(mut s: State, id: u64) {
+    if s.ws.find(id) is .Some(i) {
+        for f in s.ws.chain(s.ws.requests[i].folder) { if s.ws.find_folder(f) is .Some(k) { s.ws.folders[k].open = true } }
+    }
+    let rows = s.side_rows()
+    for n in 0..rows.len() { if rows[n].id == id { s.side.reveal(n, s.side_view()); return } }
+}
+
+/// Goes back from the history to the last reply.
+priv fn State.leave_past(mut s: State) {
+    if s.past == 0 { return }
+    s.past = 0
+    let _ = s.replies.remove(PAST)
+    s.show_reply()
+}
+
+priv fn State.show_reply(mut s: State) {
+    let text: str = ""
+    let json = false
+    let needle = s.search.trim()
+    s.search_note = ""
+    let filtered = false
+    if s.shown_reply() is .Some(r) {
+        text = if r.error.is_empty() { r.shown() } else { r.error.clone() }
+        json = r.json
+        if needle.starts_with("$$") && r.error.is_empty() {
+            match try filter_json(r.text, needle) {
+                .Ok(got) => {
+                    text = shorten(got.0)
+                    filtered = got.1 || text.len() < got.0.len()
+                    json = true
+                }
+                .Err(e) => s.search_note = e.why.clone()
+            }
+        }
+    }
+    if filtered { s.search_note = "Showing only the first matches." }
+    s.reply.set(text, json)
+    s.fit()
+    if !needle.starts_with("$$") { s.reply.find(needle) }
+}
+
+/// Changes the open request and marks the workspace for saving.
+priv fn State.change(mut s: State, f: (mut Request) -> ()) {
+    let .Some(at) = s.ws.find(s.current) else { return }
+    f(mut s.ws.requests[at])
+    s.dirty = true
+}
+
+priv fn edit_rows(mut rows: Vec<Pair>, at: u64, cell: Cell) {
+    // The empty row at the end becomes real when the user types in it.
+    if at >= rows.len() {
+        match cell {
+            .Name(t) => rows.push(Pair { name: t.clone() })
+            .Value(t) => rows.push(Pair { value: t.clone() })
+            _ => {}
+        }
+        return
+    }
+    match cell {
+        .Name(t) => rows[at].name = t.clone()
+        .Value(t) => rows[at].value = t.clone()
+        .Toggle => rows[at].on = !rows[at].on
+        .Secret => rows[at].secret = !rows[at].secret
+        .Remove => { let _ = try rows.remove(at) }
+    }
+}
+
+priv fn types_secret(rows: Vec<Pair>, at: u64, cell: Cell) -> bool { at < rows.len() && rows[at].secret && cell is .Value(_) }
+
+priv fn edit_auth(mut a: Auth, edit: AuthEdit) {
+    match edit {
+        .Kind(i) => a.kind = if i == 0 { .Inherit } else if i == 1 { .None } else if i == 2 { .Bearer } else if i == 3 { .Basic } else { .ApiKey }
+        .Token(t) => a.token = t.clone()
+        .User(t) => a.user = t.clone()
+        .Password(t) => a.password = t.clone()
+        .KeyName(t) => a.key_name = t.clone()
+        .InQuery(on) => a.in_query = on
+    }
+}
+
+priv fn State.area(mut s: State, pane: Pane, ev: AreaEvent) {
+    let out = if pane is .Body { s.body.handle(ev) } else { s.reply.handle(ev) }
+    let changed = false
+    match out {
+        .Nothing => {}
+        .Changed => changed = true
+        .Copy { text } => s.fx.push(.Copy(text.clone()))
+        .Cut { text } => { s.fx.push(.Copy(text.clone())); changed = true }
+        .Paste => s.fx.push(.Paste)
+    }
+    if changed { s.keep_body() }
+}
+
+priv fn State.keep_body(mut s: State) {
+    let text = s.body.text.clone()
+    s.change { mut r => r.body = text.clone() }
+}
+
+priv fn State.send(mut s: State, now_ns: u64) {
+    if s.flight() is .Some(_) { return }
+    let .Some(r) = s.request() else { return }
+    if is_curl(r.url) && parse_curl(r.url) is .Some(got) {
+        s.take_curl(got.clone())
+        return
+    }
+    let own = r.auth.clone()
+    r.auth = s.ws.auth_for(r.folder, own)
+    let sc = s.scope(r.folder)
+    s.leave_past()
+    match try compose(r, mut sc) {
+        .Err(e) => {
+            s.replies.insert(s.current, Reply { error: e.why.clone() })
+            s.show_reply()
+        }
+        .Ok(req) => {
+            let job = s.next_job
+            s.next_job += 1
+            s.flights.push(Flight { job, request: s.current, start_ns: now_ns, env: s.ws.env_name(), saves: r.saves.clone() })
+            s.fx.push(.Send(Job { job, request: s.current, method: r.method.clone(), req, cookies: s.cookies.clone() }))
+        }
+    }
+}
+
+/// Files a finished job. A cancelled job has no flight, so its late reply is dropped.
+pub fn State.finish(mut s: State, move d: Done) {
+    let found: Option<Flight> = .None
+    for i in 0..s.flights.len() {
+        if s.flights[i].job == d.job { found = .Some(s.flights[i].clone()); let _ = try s.flights.remove(i); break }
+    }
+    let .Some(f) = found else { return }
+    let id = d.request
+    let now = s.wall_ns / 1_000_000_000
+    for g in d.reply.cookies { take_cookies(mut s.cookies, g, now) }
+    if d.reply.error.is_empty() && d.reply.status < 400 { s.take_values(f, d.reply) }
+    // A request that is gone needs no history.
+    if s.ws.find(id) is .Some(_) {
+        let r = d.reply
+        let (entry, gone) = s.history.add(Past {
+            id: 0, request: id, at: now, method: r.method.clone(), url: r.url.clone(), status: r.status, ms: r.ms, size: r.size
+            json: r.json, error: r.error.clone(), headers: r.headers.clone()
+            // The history has no more than what the viewer shows.
+            note: if r.text.len() > MAX_SHOWN { "Only the first 2 MB of this response were kept." } else { r.note.clone() }
+        })
+        s.fx.push(.WritePast { id: entry, text: r.shown() })
+        if !gone.is_empty() { s.fx.push(.DropPast(gone)) }
+    }
+    s.dirty = true
+    s.replies.insert(id, move d.reply)
+    if id == s.current && s.past == 0 { s.show_reply() }
+}
+
+/// Runs the rules of the Extract tab.
+priv fn State.take_values(mut s: State, f: Flight, r: Reply) {
+    let done: Vec<str> = []
+    for rule in f.saves {
+        let name = rule.name.trim()
+        if !rule.on || name.is_empty() { continue }
+        match try saved_value(rule.value, r) {
+            .Ok(v) => { put_saved(mut s.saved, f.env, name, v); done.push(name) }
+            .Err(e) => { s.note = "\"$name\" was not saved. ${e.why}"; return }
+        }
+    }
+    if !done.is_empty() { s.note = "Saved ${std.text.join(done, ", ")}" }
+}
+
+priv fn State.take_curl(mut s: State, move got: Request) {
+    s.change { mut r =>
+        r.method = got.method.clone()
+        r.url = got.url.clone()
+        r.params = got.params.clone()
+        r.headers = got.headers.clone()
+        r.auth = got.auth.clone()
+        r.body_kind = got.body_kind
+        r.body = got.body.clone()
+        r.form = got.form.clone()
+        if r.name == "New request" { r.name = got.name.clone(); r.file = "" }
+    }
+    s.open(s.current)
+    s.tab = if got.body_kind is .None { 1 } else { 3 }
+    s.note = "Imported from curl"
+}
+
+/// Adds what is in `text` to the workspace.
+priv fn State.import(mut s: State, text: str) {
+    match try read_import(text) {
+        .Err(e) => s.import_report = [e.why.clone()]
+        .Ok(im) => {
+            let envs = s.ws.environments.len()
+            let first: u64 = 0
+            if is_curl(text) {
+                let home = s.new_home(0)
+                first = s.ws.add(home, im.ws.requests[0].clone())
+            } else { first = s.ws.merge(im) }
+            let added = s.ws.environments.len() - envs
+            let what: Vec<str> = []
+            if !im.ws.requests.is_empty() { what.push(count(im.ws.requests.len(), "request")) }
+            if im.ws.folders.len() > 1 { what.push(count(im.ws.folders.len(), "folder")) }
+            if added > 0 { what.push(count(added, "environment")) }
+            s.import_report = [if what.is_empty() { "The file is empty." } else { "Added ${std.text.join(what, ", ")}." }]
+            for line in im.report() { s.import_report.push(line.clone()) }
+            if im.ws.requests.is_empty() && added > 0 { s.ws.active_env = envs + 1 }
+            s.dirty = true
+            if first != 0 {
+                s.filter = ""
+                s.open(first)
+                s.reveal(first)
+            }
+        }
+    }
+}
+
+pub fn count(n: u64, what: str) -> str { if n == 1 { "1 $what" } else { "$n ${what}s" } }
+
+/// The folder for a new request: `at`, or the open request's own. An empty workspace gets a collection.
+priv fn State.new_home(mut s: State, at: u64) -> u64 {
+    let home = if at == 0 { s.home() } else { at }
+    if home == 0 { home = s.ws.add_folder(0, Folder { id: 0, name: "My collection" }) }
+    home
+}
+
+/// Takes a workspace that was read from disk again.
+pub fn State.reload(mut s: State, l: Loaded) {
+    let old: str = if s.request() is .Some(r) { r.body } else { "" }
+    s.ws = l.ws.clone()
+    s.note = l.why.clone()
+    s.history.link(s.ws)
+    if s.dialog is .Folder(id) && s.ws.find_folder(id) is .None { s.dialog = .None }
+    if s.dialog is .Move(_) { s.dialog = .None }
+    if s.request() is .Some(r) {
+        // The caret stays when the body is the same.
+        if r.body != old { s.body.set(r.body, r.body_kind is .Json) }
+    } else { s.open(s.ws.first()) }
+    s.fit()
+}
+
+/// Forgets the history and replies of requests that are gone.
+priv fn State.forget(mut s: State, ids: Vec<u64>) {
+    let gone = s.history.forget(ids)
+    if !gone.is_empty() { s.fx.push(.DropPast(gone)) }
+    for id in ids { let _ = s.replies.remove(id) }
+    s.flights = s.flights.filter { f => !ids.contains(f.request) }
+    s.dirty = true
+}
+
+priv fn State.open_env(s: State) -> Option<u64> {
+    if s.ws.active_env == 0 || s.ws.active_env > s.ws.environments.len() { .None } else { .Some(s.ws.active_env - 1) }
+}
+
+priv fn State.dialog_folder(s: State) -> Option<u64> {
+    if s.dialog is .Folder(id) { s.ws.find_folder(id) } else { .None }
+}
+
+/// The folders that item `id` can move to, with their full names. `0` is the top level.
+pub fn State.targets(s: State, id: u64) -> Vec<(u64, str)> {
+    let out: Vec<(u64, str)> = []
+    if s.ws.can_move(id, 0) { out.push((0, "Top level")) }
+    for row in s.ws.rows(true, "") {
+        if !row.folder || !s.ws.can_move(id, row.id) { continue }
+        let names: str = ""
+        for f in s.ws.chain(row.id) {
+            if s.ws.find_folder(f) is .Some(i) { names = if names.is_empty() { s.ws.folders[i].name.clone() } else { "${s.ws.folders[i].name} / $names" } }
+        }
+        out.push((row.id, names))
+    }
+    out
+}
+
+pub fn update(mut s: State, move msg: Msg, now_ns: u64) {
+    // A menu closes on the next action, and a delete must be confirmed at once.
+    let passive = msg is .Poll || msg is .SaveNow || msg is .Resized { .. } || msg is .Side(_) || msg is .GotPast { .. } || msg is .GotDir { .. }
+    s.now_ns = now_ns
+    if !passive {
+        if !(msg is .OpenMenu(_)) { s.menu = .None }
+        if !(msg is .Delete) && !(msg is .DeleteFolder) && !(msg is .DeleteEnvironment) { s.confirm = false }
+        s.note = ""
+    }
+    match msg {
+        .Poll | .SaveNow => {}
+        .Resized { w, h, focused } => {
+            // The size is kept for the next start.
+            if s.w != w || s.h != h { s.dirty = true }
+            s.w = w; s.h = h; s.focused = focused
+            s.fit()
+        }
+        .Side(ev) => s.side.handle(ev, s.side_rows().len(), s.side_view())
+        .Select(id) => s.open(id)
+        .Fold(id) => if s.ws.find_folder(id) is .Some(i) {
+            s.ws.folders[i].open = !s.ws.folders[i].open
+            s.dirty = true
+            s.fit()
+        }
+        .NewRequest(at) => {
+            let home = s.new_home(at)
+            let id = s.ws.add(home, Request { id: 0 })
+            s.dirty = true
+            s.filter = ""
+            s.dialog = .None
+            s.open(id)
+            s.reveal(id)
+            s.fx.push(.FocusUrl)
+        }
+        .NewFolder(parent) => {
+            let id = s.ws.add_folder(parent, Folder { id: 0, name: if parent == 0 { "New collection" } else { "New folder" } })
+            if s.ws.find_folder(parent) is .Some(i) { s.ws.folders[i].open = true }
+            s.filter = ""
+            s.dirty = true
+            s.dialog = .Folder(id)
+            s.reveal(id)
+        }
+        .Duplicate => if s.request() is .Some(r) {
+            r.name = "${r.name} copy"
+            let id = s.ws.add(r.folder, r.clone())
+            s.dirty = true
+            s.open(id)
+            s.reveal(id)
+        }
+        .Delete => {
+            if !s.confirm { s.confirm = true; return }
+            let rows = s.side_rows()
+            let id = s.current
+            let gone = s.ws.remove(id)
+            s.forget(gone)
+            // The next request in the sidebar takes its place, or the one before it.
+            let next: u64 = 0
+            let passed = false
+            for row in rows {
+                if row.id == id { passed = true; continue }
+                if row.folder { continue }
+                next = row.id
+                if passed { break }
+            }
+            s.open(if next == 0 { s.ws.first() } else { next })
+            s.fit()
+        }
+        .DeleteFolder => {
+            let .Folder(id) = s.dialog else { return }
+            // An empty folder loses nothing.
+            if !s.confirm && !s.ws.is_empty_folder(id) { s.confirm = true; return }
+            let gone = s.ws.remove(id)
+            s.forget(gone)
+            s.dialog = .None
+            if gone.contains(s.current) || s.current == 0 { s.open(s.ws.first()) }
+            s.confirm = false
+            s.fit()
+        }
+        .Shift(up) => {
+            let id = if s.dialog is .Folder(f) { f } else { s.current }
+            if s.ws.shift(id, up) { s.dirty = true; s.reveal(id) }
+        }
+        .Filter(t) => { s.filter = t; s.side = Scroller {} }
+        .RenameRequest(t) => s.change { mut r =>
+            // The file keeps its name when only the case or a sign changes.
+            if slug(t) != slug(r.name) { r.file = "" }
+            r.name = t.clone()
+        }
+        .RenameFolder(t) => if s.dialog_folder() is .Some(i) {
+            if slug(t) != slug(s.ws.folders[i].name) { s.ws.folders[i].file = "" }
+            s.ws.folders[i].name = t
+            s.dirty = true
+        }
+        .Url(t) => {
+            // Import a paste at once. A command typed by hand waits for Send.
+            let old: str = if s.request() is .Some(r) { r.url.clone() } else { "" }
+            let typed = t.starts_with(old) && t.len() <= old.len() + 4
+            if !typed && is_curl(t) && parse_curl(t) is .Some(got) { s.take_curl(got.clone()); return }
+            s.change { mut r => r.url = t.clone() }
+        }
+        .Reveal => s.reveal = true
+        .OpenMenu(m) => s.menu = if s.menu == m { .None } else { m }
+        // The menu can end with the request's own unusual method.
+        .PickMethod(i) => if i < METHODS.len() { s.change { mut r => r.method = METHODS[i].clone() } }
+        .PickEnvironment(i) => { s.reveal = false; s.ws.active_env = i; s.dirty = true }
+        .Tab(i) => s.tab = i
+        .ReplyTab(i) => s.reply_tab = i
+        .Auth { folder, edit } => {
+            // The box must not turn into dots under the hands of the user.
+            if edit is .Token(_) || edit is .Password(_) { s.reveal = true }
+            if folder == 0 { s.change { mut r => edit_auth(mut r.auth, edit) } } else if s.ws.find_folder(folder) is .Some(i) {
+                edit_auth(mut s.ws.folders[i].auth, edit)
+                s.dirty = true
+            }
+        }
+        .PickBody(i) => {
+            s.change { mut r => r.body_kind = if i == 0 { .None } else if i == 1 { .Json } else if i == 2 { .Text } else { .Form } }
+            if s.request() is .Some(r) { s.body.set(r.body, r.body_kind is .Json) }
+        }
+        .Tidy => match try std.json.format_pretty(s.body.text) {
+            .Ok(text) => { s.body.set(text, true); s.keep_body() }
+            .Err(_) => s.note = "The body is not valid JSON"
+        }
+        .Row { table, at, cell } => match table {
+            .Params => s.change { mut r => edit_rows(mut r.params, at, cell) }
+            .Headers => s.change { mut r => edit_rows(mut r.headers, at, cell) }
+            .Form => s.change { mut r => edit_rows(mut r.form, at, cell) }
+            .Saves => s.change { mut r => edit_rows(mut r.saves, at, cell) }
+            .Vars => if s.open_env() is .Some(i) { s.reveal = s.reveal || types_secret(s.ws.environments[i].vars, at, cell); edit_rows(mut s.ws.environments[i].vars, at, cell); s.dirty = true }
+            .FolderVars => if s.dialog_folder() is .Some(i) { s.reveal = s.reveal || types_secret(s.ws.folders[i].vars, at, cell); edit_rows(mut s.ws.folders[i].vars, at, cell); s.dirty = true }
+        }
+        .Edit { pane, ev } => s.area(pane, ev)
+        .Pasted(t) => if s.body.insert(t) is .Changed { s.keep_body() }
+        .Send => s.send(now_ns)
+        .Cancel => {
+            for i in 0..s.flights.len() {
+                if s.flights[i].request == s.current { let _ = try s.flights.remove(i); break }
+            }
+        }
+        .CopyReply => if s.shown_reply() is .Some(r) {
+            // With a filter, the user wants what the filter shows.
+            let text = if !r.error.is_empty() { r.error.clone() } else if s.search.trim().starts_with("$$") && s.search_note.is_empty() { s.reply.text.clone() } else { r.text.clone() }
+            s.fx.push(.Copy(text))
+            s.note = "Response copied"
+        }
+        .CopyCurl => if s.request() is .Some(r) {
+            let own = r.auth.clone()
+            r.auth = s.ws.auth_for(r.folder, own)
+            let sc = s.scope(r.folder)
+            match try to_curl(r, mut sc) {
+                .Ok(line) => { s.fx.push(.Copy(line.clone())); s.note = "curl command copied" }
+                .Err(e) => s.note = e.why.clone()
+            }
+        }
+        .Open(d) => {
+            s.dialog = d
+            s.reveal = false
+            s.import_report.clear()
+            if d is .Import { s.fx.push(.Look(s.import_dir.clone())) }
+            if d is .Variables {
+                if s.ws.environments.is_empty() { s.ws.environments.push(Environment { name: "New environment" }); s.dirty = true }
+                if s.ws.active_env == 0 { s.ws.active_env = 1; s.dirty = true }
+            }
+            if d is .Cookies { drop_expired(mut s.cookies, s.wall_ns / 1_000_000_000) }
+        }
+        .MoveTo(to) => if s.dialog is .Move(id) {
+            s.ws.move_to(id, to)
+            s.dialog = .None
+            s.dirty = true
+            if s.ws.find_folder(to) is .Some(i) { s.ws.folders[i].open = true }
+            s.reveal(id)
+        }
+        .NewEnvironment => {
+            let name: str = "New environment"
+            let n: u64 = 2
+            while s.ws.has_environment(name) { name = "New environment $n"; n += 1 }
+            s.ws.environments.push(Environment { name })
+            s.ws.active_env = s.ws.environments.len()
+            s.dirty = true
+        }
+        .RenameEnvironment(t) => if s.open_env() is .Some(i) {
+            let old = s.ws.environments[i].name.clone()
+            if slug(t) != slug(old) { s.ws.environments[i].file = "" }
+            s.ws.environments[i].name = t.clone()
+            // Saved values follow their environment.
+            if !s.ws.has_environment(old) { for k in 0..s.saved.len() { if s.saved[k].env == old { s.saved[k].env = t.clone() } } }
+            s.dirty = true
+        }
+        .DeleteEnvironment => if s.open_env() is .Some(i) {
+            if !s.confirm && !s.ws.environments[i].vars.is_empty() { s.confirm = true; return }
+            s.confirm = false
+            let old = s.ws.environments[i].name.clone()
+            let _ = try s.ws.environments.remove(i)
+            if !s.ws.has_environment(old) { s.saved = s.saved.filter { v => v.env != old } }
+            s.ws.active_env = if s.ws.environments.is_empty() { 0 } else { 1 }
+            if s.ws.active_env == 0 { s.dialog = .None }
+            s.dirty = true
+        }
+        .DropSaved(at) => { let _ = try s.saved.remove(at); s.dirty = true }
+        .DropCookie(at) => { let _ = try s.cookies.remove(at); s.dirty = true }
+        .ClearCookies => { s.cookies.clear(); s.dirty = true }
+        .Search(t) => {
+            let filter = t.trim().starts_with("$$") || s.search.trim().starts_with("$$")
+            s.search = t
+            if filter { s.show_reply() } else { s.reply.find(s.search.trim()) }
+        }
+        .SearchNext(back) => s.reply.find_next(back)
+        .FocusSearch => { s.reply_tab = 0; s.fx.push(.FocusSearch) }
+        .OpenPast(id) => {
+            s.reply_tab = 0
+            if id == 0 { s.leave_past() } else { s.fx.push(.ReadPast { id, quiet: false }) }
+        }
+        .GotPast { id, text } => {
+            for p in s.history.items {
+                // The user may have gone to another request by now.
+                if p.id != id || p.request != s.current { continue }
+                // The newest one is the last reply itself, when that is not in memory.
+                let newest = !s.replies.contains(s.current) && s.history.items[s.history.of(s.current)[0]].id == id
+                s.replies.insert(if newest { s.current } else { PAST }, Reply {
+                    error: p.error.clone(), status: p.status, ms: p.ms, size: p.size, method: p.method.clone(), url: p.url.clone()
+                    headers: p.headers.clone(), text, json: p.json, note: p.note.clone()
+                })
+                s.past = if newest { 0 } else { id }
+                s.show_reply()
+                return
+            }
+        }
+        .ClearHistory => {
+            let gone = s.history.forget([s.current])
+            if !gone.is_empty() { s.fx.push(.DropPast(gone)) }
+            s.leave_past()
+            s.dirty = true
+        }
+        .ImportPath(t) => s.import_path = t
+        .ImportFile => s.fx.push(.ReadFile(s.import_path.trim().replace("\"", "")))
+        .ImportPick(path) => { s.import_path = path.clone(); s.fx.push(.ReadFile(path)) }
+        .Browse(dir) => { s.import_report.clear(); s.fx.push(.Look(dir)) }
+        .GotDir { dir, entries } => { s.import_path = dir.clone(); s.import_dir = dir; s.import_list = move entries }
+        .PasteImport => s.fx.push(.PasteImport)
+        .GotImport(text) => s.import(text)
+        .ImportFailed(why) => s.import_report = [why.clone()]
+        .Theme => { s.ws.light = !s.ws.light; s.dirty = true }
+        .FocusUrl => s.fx.push(.FocusUrl)
+        .Dismiss => {}
+    }
+}

@@ -1,0 +1,492 @@
+/// A text area over a monospace grid: long lines wrap, and only visible rows are drawn. It edits
+/// the request body and, with `read_only`, shows the response. This file holds its state and
+/// editing rules. `area_view.blood` draws it.
+namespace vein
+
+/// One visual row: bytes `from..to` of the text. `quoted` says it starts inside a JSON string.
+@derive(Copy, Eq, Show)
+pub struct Row { pub from: u64, pub to: u64, pub quoted: bool }
+
+priv struct Snapshot { text: str, caret: u64 }
+
+pub struct Area {
+    pub text: str = ""
+    pub rows: Vec<Row> = [Row { from: 0, to: 0, quoted: false }]
+    pub cols: u64 = 80
+    /// Whole rows that fit in view.
+    pub view: u64 = 20
+    /// First row in view.
+    pub top: u64 = 0
+    pub caret: u64 = 0
+    pub anchor: u64 = 0
+    pub read_only: bool = false
+    pub json: bool = false
+    /// What a search found, in order. The selection marks the current one.
+    pub hits: Vec<Hit> = []
+    pub hit: u64 = 0
+    priv goal: Option<u64> = .None
+    priv wheel: f32 = 0.0
+    /// The left button is down here, so pointer moves extend the selection.
+    pub held: bool = false
+    priv dragging_bar: bool = false
+    priv typing: bool = false
+    priv undo: Vec<Snapshot> = []
+    priv redo: Vec<Snapshot> = []
+}
+
+/// What the user did, in rows and columns of the visible grid.
+@derive(Eq, Show)
+pub enum AreaEvent {
+    Press { row: u64, col: u64, clicks: u32, extend: bool }
+    Drag { row: i64, col: u64 }
+    /// The scroll bar was pressed or dragged, as a share of its height.
+    Bar { at: f32, start: bool }
+    Release
+    Wheel { rows: f32 }
+    Key { key: ui.KeyIn, mods: ui.Mods }
+    Text { text: str }
+}
+
+/// What the app must do after an event.
+@derive(Eq, Show)
+pub enum AreaOut { Nothing, Changed, Copy { text: str }, Cut { text: str }, Paste }
+
+priv const UNDO_STEPS: u64 = 200
+
+/// Line ends become `\n` and tabs become two spaces, so every character is one cell.
+priv fn clean(text: str) -> str {
+    if !text.contains("\r") && !text.contains("\t") { return text.clone() }
+    text.replace("\r\n", "\n").replace("\r", "\n").replace("\t", "  ")
+}
+
+priv fn char_len(b: u8) -> u64 { if b < 128 { 1 } else if b < 224 { 2 } else if b < 240 { 3 } else { 4 } }
+
+priv fn is_word(b: u8) -> bool {
+    b >= 128 || b == '_' || (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+/// Splits the text into rows of at most `cols` characters. Plain text breaks between words where it can.
+priv fn Area.wrap(mut a: Area) {
+    a.rows.clear()
+    let n = a.text.len()
+    let from: u64 = 0
+    let count: u64 = 0
+    let at: u64 = 0
+    let quoted = false
+    let starts_quoted = false
+    // The place after the last space of this row, and how many characters lie before it.
+    let word: u64 = 0
+    let before: u64 = 0
+    while at < n {
+        let b = a.text.byte(at)
+        if b == '\n' {
+            a.rows.push(Row { from, to: at, quoted: starts_quoted })
+            at += 1
+            from = at
+            count = 0
+            quoted = false
+            starts_quoted = false
+            continue
+        }
+        if count == a.cols {
+            let split = !a.json && b != ' ' && word > from
+            let to = if split { word } else { at }
+            a.rows.push(Row { from, to, quoted: starts_quoted })
+            from = to
+            count = if split { count - before } else { 0 }
+            starts_quoted = quoted
+        }
+        if a.json {
+            if b == '"' { quoted = !quoted } else if b == '\\' && quoted && at + 1 < n && a.text.byte(at + 1) != '\n' && count + 1 < a.cols {
+                at += 1
+                count += 1
+            }
+        }
+        at += char_len(a.text.byte(at))
+        count += 1
+        if b == ' ' { word = at; before = count }
+    }
+    a.rows.push(Row { from, to: n, quoted: starts_quoted })
+    if a.top > a.max_top() { a.top = a.max_top() }
+}
+
+pub fn Area.max_top(a: Area) -> u64 { if a.rows.len() > a.view { a.rows.len() - a.view } else { 0 } }
+
+/// Replaces everything. The old text cannot come back with undo.
+pub fn Area.set(mut a: Area, text: str, json: bool) {
+    a.text = clean(text)
+    a.json = json
+    a.caret = 0
+    a.anchor = 0
+    a.top = 0
+    a.goal = .None
+    a.typing = false
+    a.undo.clear()
+    a.redo.clear()
+    a.hits.clear()
+    a.wrap()
+}
+
+/// Fits the area to a new size.
+pub fn Area.resize(mut a: Area, cols: u64, view: u64) {
+    let c = std.num.max(cols, 8)
+    let v = std.num.max(view, 1)
+    if c == a.cols && v == a.view { return }
+    let keep = if a.rows.is_empty() { 0 } else { a.rows[a.top].from }
+    a.cols = c
+    a.view = v
+    a.wrap()
+    a.top = std.num.min(a.row_of(keep), a.max_top())
+}
+
+pub fn Area.from(a: Area) -> u64 { std.num.min(a.anchor, a.caret) }
+pub fn Area.to(a: Area) -> u64 { std.num.max(a.anchor, a.caret) }
+pub fn Area.selected(a: Area) -> str { a.text[a.from()..a.to()].clone() }
+
+/// The row that shows byte `at`.
+pub fn Area.row_of(a: Area, at: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = a.rows.len()
+    while lo + 1 < hi {
+        let mid = (lo + hi) / 2
+        if a.rows[mid].from <= at { lo = mid } else { hi = mid }
+    }
+    lo
+}
+
+/// How many characters lie before byte `at` in its row.
+pub fn Area.col_of(a: Area, row: u64, at: u64) -> u64 {
+    let i = a.rows[row].from
+    let n: u64 = 0
+    while i < at && i < a.rows[row].to { i += char_len(a.text.byte(i)); n += 1 }
+    n
+}
+
+/// The byte at `col` of `row`, or the end of a shorter row.
+pub fn Area.byte_at(a: Area, row: u64, col: u64) -> u64 {
+    let r = a.rows[std.num.min(row, a.rows.len() - 1)]
+    let i = r.from
+    let n: u64 = 0
+    while i < r.to && n < col { i += char_len(a.text.byte(i)); n += 1 }
+    i
+}
+
+priv fn Area.prev(a: Area, at: u64) -> u64 {
+    if at == 0 { return 0 }
+    let i = at - 1
+    while i > 0 && !a.text.is_char_boundary(i) { i -= 1 }
+    i
+}
+
+priv fn Area.next(a: Area, at: u64) -> u64 {
+    if at >= a.text.len() { a.text.len() } else { at + char_len(a.text.byte(at)) }
+}
+
+priv fn Area.word_left(a: Area, at: u64) -> u64 {
+    let i = at
+    while i > 0 && !is_word(a.text.byte(i - 1)) { i -= 1 }
+    while i > 0 && is_word(a.text.byte(i - 1)) { i -= 1 }
+    i
+}
+
+priv fn Area.word_right(a: Area, at: u64) -> u64 {
+    let i = at
+    let n = a.text.len()
+    while i < n && !is_word(a.text.byte(i)) { i += 1 }
+    while i < n && is_word(a.text.byte(i)) { i += 1 }
+    i
+}
+
+/// Scrolls just enough to show the caret.
+priv fn Area.reveal(mut a: Area) {
+    let row = a.row_of(a.caret)
+    if row < a.top { a.top = row } else if row >= a.top + a.view { a.top = row + 1 - a.view }
+}
+
+priv fn Area.go(mut a: Area, at: u64, extend: bool) {
+    a.caret = at
+    if !extend { a.anchor = at }
+    a.typing = false
+    a.reveal()
+}
+
+priv fn Area.remember(mut a: Area) {
+    if a.undo.len() >= UNDO_STEPS { let _ = try a.undo.remove(0) }
+    a.undo.push(Snapshot { text: a.text.clone(), caret: a.caret })
+    a.redo.clear()
+}
+
+/// Puts `text` in place of bytes `from..to`.
+priv fn Area.splice(mut a: Area, from: u64, to: u64, text: str) {
+    let out = std.text.with_capacity(a.text.len() + text.len())
+    let head: view str = a.text[..from]
+    out.push(head)
+    out.push(text)
+    let tail: view str = a.text[to..]
+    out.push(tail)
+    a.text = move out
+    a.caret = from + text.len()
+    a.anchor = a.caret
+    a.goal = .None
+    a.hits.clear()
+    a.wrap()
+    a.reveal()
+}
+
+/// Types or pastes `text` over the selection.
+pub fn Area.insert(mut a: Area, text: str) -> AreaOut {
+    if a.read_only { return .Nothing }
+    let one = text.len() <= 4 && text != "\n" && a.from() == a.to()
+    if !(one && a.typing) { a.remember() }
+    a.splice(a.from(), a.to(), clean(text))
+    a.typing = one && text != " "
+    .Changed
+}
+
+priv fn Area.erase(mut a: Area, from: u64, to: u64) -> AreaOut {
+    if a.read_only || from == to { return .Nothing }
+    a.remember()
+    a.typing = false
+    a.splice(from, to, "")
+    .Changed
+}
+
+priv fn Area.step_back(mut a: Area, redo: bool) -> AreaOut {
+    if a.read_only { return .Nothing }
+    let got = if redo { try a.redo.pop() } else { try a.undo.pop() }
+    let .Some(s) = (move got).ok() else { return .Nothing }
+    let now = Snapshot { text: a.text.clone(), caret: a.caret }
+    if redo { a.undo.push(move now) } else { a.redo.push(move now) }
+    a.text = s.text.clone()
+    a.caret = s.caret
+    a.anchor = s.caret
+    a.typing = false
+    a.wrap()
+    a.reveal()
+    .Changed
+}
+
+/// The spaces that start the caret's line, so Enter keeps the indent.
+priv fn Area.indent(a: Area) -> str {
+    let i = a.from()
+    while i > 0 && a.text.byte(i - 1) != '\n' { i -= 1 }
+    let j = i
+    while j < a.from() && a.text.byte(j) == ' ' { j += 1 }
+    a.text[i..j].clone()
+}
+
+/// Whether the area uses this key. Other keys stay free for app shortcuts and Tab focus.
+pub fn takes(read_only: bool, key: ui.KeyIn, mods: ui.Mods) -> bool {
+    match key {
+        .Left | .Right | .Up | .Down | .Home | .End | .PageUp | .PageDown => !mods.opt
+        .Char(c) => mods.cmd && !mods.opt && (c == 'a' || c == 'c' || (!read_only && (c == 'x' || c == 'v' || c == 'z' || c == 'y')))
+        .Enter => !read_only && !mods.cmd
+        .Backspace | .Delete | .Space => !read_only
+        .Tab => !read_only && !mods.shift && !mods.cmd
+        _ => false
+    }
+}
+
+priv fn Area.key(mut a: Area, key: ui.KeyIn, mods: ui.Mods) -> AreaOut {
+    if !takes(a.read_only, key, mods) { return .Nothing }
+    let ext = mods.shift
+    let row = a.row_of(a.caret)
+    let goal = a.goal ?? a.col_of(row, a.caret)
+    let vertical = false
+    let out: AreaOut = .Nothing
+    let has = a.from() != a.to()
+    match key {
+        .Left => a.go(if mods.cmd { a.word_left(a.caret) } else if has && !ext { a.from() } else { a.prev(a.caret) }, ext)
+        .Right => a.go(if mods.cmd { a.word_right(a.caret) } else if has && !ext { a.to() } else { a.next(a.caret) }, ext)
+        .Up => { a.go(if row == 0 { 0 } else { a.byte_at(row - 1, goal) }, ext); vertical = true }
+        .Down => { a.go(if row + 1 >= a.rows.len() { a.text.len() } else { a.byte_at(row + 1, goal) }, ext); vertical = true }
+        .PageUp => { a.go(a.byte_at(if row > a.view { row - a.view } else { 0 }, goal), ext); vertical = true }
+        .PageDown => { a.go(a.byte_at(row + a.view, goal), ext); vertical = true }
+        .Home => a.go(if mods.cmd { 0 } else { a.rows[row].from }, ext)
+        .End => a.go(if mods.cmd { a.text.len() } else { a.rows[row].to }, ext)
+        .Enter => { let pad = a.indent(); out = a.insert("\n$pad") }
+        .Space => out = a.insert(" ")
+        .Tab => out = a.insert("  ")
+        .Backspace => {
+            let from = if has { a.from() } else if mods.cmd { a.word_left(a.caret) } else { a.prev(a.caret) }
+            out = a.erase(from, a.to())
+        }
+        .Delete => {
+            let to = if has { a.to() } else if mods.cmd { a.word_right(a.caret) } else { a.next(a.caret) }
+            out = a.erase(a.from(), to)
+        }
+        .Char(c) => {
+            if c == 'a' {
+                a.anchor = 0
+                a.caret = a.text.len()
+            } else if c == 'v' { out = .Paste } else if c == 'z' { out = a.step_back(ext) } else if c == 'y' {
+                out = a.step_back(true)
+            } else if has {
+                let text = a.selected()
+                if c == 'x' { let _ = a.erase(a.from(), a.to()); out = .Cut { text } } else { out = .Copy { text } }
+            }
+        }
+        _ => {}
+    }
+    a.goal = if vertical { .Some(goal) } else { .None }
+    out
+}
+
+pub fn Area.handle(mut a: Area, ev: AreaEvent) -> AreaOut {
+    match ev {
+        .Press { row, col, clicks, extend } => {
+            let at = a.byte_at(a.top + row, col)
+            a.goal = .None
+            a.dragging_bar = false
+            a.held = true
+            a.go(at, extend)
+            if clicks == 2 {
+                while a.anchor > 0 && is_word(a.text.byte(a.anchor - 1)) { a.anchor -= 1 }
+                while a.caret < a.text.len() && is_word(a.text.byte(a.caret)) { a.caret += 1 }
+            } else if clicks > 2 {
+                while a.anchor > 0 && a.text.byte(a.anchor - 1) != '\n' { a.anchor -= 1 }
+                while a.caret < a.text.len() && a.text.byte(a.caret) != '\n' { a.caret += 1 }
+            }
+            .Nothing
+        }
+        .Drag { row, col } => {
+            let want = a.top.to_i64() + row
+            a.go(a.byte_at(if want < 0 { 0 } else { want.to_u64() }, col), true)
+            .Nothing
+        }
+        .Bar { at, start } => {
+            if start {
+                a.dragging_bar = true
+                a.held = true
+            }
+            if a.dragging_bar {
+                let share = std.num.clamp(at, 0.0, 1.0)
+                a.top = std.f32.round(share * a.max_top().to_f32()).to_u64()
+            }
+            .Nothing
+        }
+        .Release => { a.dragging_bar = false; a.held = false; .Nothing }
+        .Wheel { rows } => {
+            let sum = a.wheel + rows
+            let whole = std.f32.floor(sum)
+            a.wheel = sum - whole
+            let want = a.top.to_i64() + whole.to_i64()
+            a.top = if want < 0 { 0 } else { std.num.min(want.to_u64(), a.max_top()) }
+            .Nothing
+        }
+        .Key { key, mods } => a.key(key, mods)
+        .Text { text } => a.insert(text)
+    }
+}
+
+/// Bytes `from..to` of the text.
+@derive(Copy, Eq, Show)
+pub struct Hit { pub from: u64, pub to: u64 }
+
+/// The most places that a search marks.
+pub const MAX_HITS: u64 = 10_000
+
+priv fn low(b: u8) -> u8 { if b >= 'A' && b <= 'Z' { b + 32 } else { b } }
+
+/// Every place of `needle` in `text`. The case of the letters A to Z does not matter.
+pub fn hits_in(text: str, needle: str) -> Vec<Hit> {
+    let out: Vec<Hit> = []
+    let n = needle.len()
+    if n == 0 { return out }
+    let first = low(needle.byte(0))
+    let i: u64 = 0
+    while i + n <= text.len() && out.len() < MAX_HITS {
+        if low(text.byte(i)) == first {
+            let k: u64 = 1
+            while k < n && low(text.byte(i + k)) == low(needle.byte(k)) { k += 1 }
+            if k == n { out.push(Hit { from: i, to: i + n }); i += n; continue }
+        }
+        i += 1
+    }
+    out
+}
+
+/// Marks every `needle` and goes to the first one from the top of the view.
+pub fn Area.find(mut a: Area, needle: str) {
+    a.hits = hits_in(a.text, needle)
+    a.hit = 0
+    if a.hits.is_empty() { a.anchor = a.caret; return }
+    let top = a.rows[a.top].from
+    while a.hit < a.hits.len() && a.hits[a.hit].from < top { a.hit += 1 }
+    if a.hit == a.hits.len() { a.hit = 0 }
+    a.show_hit()
+}
+
+/// Goes to the next or previous place, and around at the ends.
+pub fn Area.find_next(mut a: Area, back: bool) {
+    let n = a.hits.len()
+    if n == 0 { return }
+    a.hit = if back { (a.hit + n - 1) % n } else { (a.hit + 1) % n }
+    a.show_hit()
+}
+
+priv fn Area.show_hit(mut a: Area) {
+    let h = a.hits[a.hit]
+    a.go(h.from, false)
+    a.anchor = h.to
+    // Some lines around it help to read it.
+    let row = a.row_of(h.from)
+    if row < a.top + 2 { a.top = if row > 2 { row - 2 } else { 0 } }
+    if row + 3 > a.top + a.view { a.top = std.num.min(row + 3 - std.num.min(a.view, row + 3), a.max_top()) }
+}
+
+/// The hits that touch bytes `from..to`.
+pub fn Area.hits_near(a: Area, from: u64, to: u64) -> Vec<Hit> {
+    let lo: u64 = 0
+    let hi = a.hits.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if a.hits[mid].to <= from { lo = mid + 1 } else { hi = mid }
+    }
+    let out: Vec<Hit> = []
+    while lo < a.hits.len() && a.hits[lo].from < to { out.push(a.hits[lo]); lo += 1 }
+    out
+}
+
+pub fn Area.is_dragging_bar(a: Area) -> bool { a.dragging_bar }
+
+@derive(Copy, Eq, Show)
+pub enum Ink { Plain, Key, Text, Number, Word, Mark }
+
+/// A run of one colour in a row.
+@derive(Copy, Eq, Show)
+pub struct Span { pub from: u64, pub to: u64, pub ink: Ink }
+
+/// Colours one row of JSON.
+pub fn spans(text: str, row: Row) -> Vec<Span> {
+    let out: Vec<Span> = []
+    let i = row.from
+    let quoted = row.quoted
+    while i < row.to {
+        let from = i
+        let b = text.byte(i)
+        if quoted || b == '"' {
+            if !quoted { i += 1 }
+            quoted = false
+            while i < row.to && text.byte(i) != '"' {
+                if text.byte(i) == '\\' && i + 1 < row.to { i += 1 }
+                i += char_len(text.byte(i))
+            }
+            if i < row.to { i += 1 }
+            let j = i
+            while j < text.len() && text.byte(j) == ' ' { j += 1 }
+            let named = j < text.len() && text.byte(j) == ':'
+            out.push(Span { from, to: i, ink: if named { .Key } else { .Text } })
+        } else if b == '-' || (b >= '0' && b <= '9') {
+            while i < row.to && (is_word(text.byte(i)) || text.byte(i) == '.' || text.byte(i) == '-' || text.byte(i) == '+') { i += 1 }
+            out.push(Span { from, to: i, ink: .Number })
+        } else if is_word(b) {
+            while i < row.to && is_word(text.byte(i)) { i += 1 }
+            out.push(Span { from, to: i, ink: .Word })
+        } else {
+            while i < row.to && text.byte(i) != '"' && text.byte(i) != '-' && !is_word(text.byte(i)) { i += 1 }
+            out.push(Span { from, to: i, ink: .Mark })
+        }
+    }
+    out
+}

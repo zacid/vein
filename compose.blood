@@ -1,0 +1,219 @@
+/// Turns a saved request into the request that goes on the wire.
+namespace vein
+
+pub const USER_AGENT: str = "Vein/0.2"
+
+/// Why a request could not be built, in words for the user.
+pub struct Invalid { pub why: str }
+
+/// What `{{name}}` can mean while one request is built.
+pub struct Scope {
+    /// Values saved from responses. They are used as they are, so a server cannot make Vein fill
+    /// in another variable, such as a password.
+    pub saved: Vec<Pair> = []
+    /// The user's own variables. They can use other variables.
+    pub vars: Vec<Pair> = []
+    /// The time that `{{$timestamp}}` gives, in nanoseconds since 1970.
+    pub wall_ns: i64 = 0
+    /// Where the random values start.
+    pub seed: u64 = 0
+}
+
+/// The names of the values that Vein makes itself.
+pub const DYNAMIC: str = "$$uuid, $$timestamp, $$isoTimestamp and $$randomInt"
+
+/// The most text that variables can grow to. It stops variables that multiply each other.
+priv const MAX_FILLED: u64 = 33_554_432
+
+/// The next random number (SplitMix64). It is for test data, not for secrets.
+@overflow(wrap)
+priv fn Scope.random(mut sc: Scope) -> u64 {
+    sc.seed += 0x9e3779b97f4a7c15
+    let z = sc.seed
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9
+    z = (z ^ (z >> 27)) * 0x94d049bb133111eb
+    z ^ (z >> 31)
+}
+
+const HEX: str = "0123456789abcdef"
+
+priv fn Scope.uuid(mut sc: Scope) -> str {
+    let a = sc.random()
+    let b = sc.random()
+    // Version 4, variant 1.
+    a = (a & 0xffff_ffff_ffff_0fff) | 0x4000
+    b = (b & 0x3fff_ffff_ffff_ffff) | 0x8000_0000_0000_0000
+    let out: str = ""
+    for i in 0..32u64 {
+        if i == 8 || i == 12 || i == 16 || i == 20 { out.push("-") }
+        let word = if i < 16 { a } else { b }
+        let d = (word >> ((15 - i % 16) * 4).to_u32()) & 15
+        let digit: view str = HEX[d..d + 1]
+        out.push(digit)
+    }
+    out
+}
+
+priv fn Scope.made(mut sc: Scope, name: str) -> Option<str> {
+    match name {
+        // Postman and Insomnia use the other names.
+        "$$uuid" | "$$guid" | "$$randomUUID" => .Some(sc.uuid())
+        "$$timestamp" => .Some("${sc.wall_ns / 1_000_000_000}")
+        "$$isoTimestamp" => .Some(std.time.format_rfc3339(std.time.Timestamp { ns: sc.wall_ns / 1_000_000 * 1_000_000 }))
+        "$$randomInt" => .Some("${sc.random() % 1001}")
+        _ => .None
+    }
+}
+
+/// Replaces each `{{name}}` with its value.
+pub fn expand(text: str, mut sc: Scope) -> str fails { Invalid } { fill(text, mut sc, [])? }
+
+/// `trail` holds the variables around this text, so one that uses itself is found.
+priv fn fill(text: str, mut sc: Scope, trail: Vec<str>) -> str fails { Invalid } {
+    let out: str = ""
+    let at: u64 = 0
+    while at < text.len() {
+        let .Ok(open) = (try text.find_from("{{", at)) else { break }
+        let .Ok(close) = (try text.find_from("}}", open + 2)) else { break }
+        let before: view str = text[at..open]
+        out.push(before)
+        let name = text[open + 2..close].trim()
+        out.push(value_of(name, mut sc, trail)?)
+        if out.len() > MAX_FILLED { fail Invalid { why: "The variable \"$name\" makes the request larger than 32 MB." } }
+        at = close + 2
+    }
+    let rest: view str = text[at..]
+    out.push(rest)
+    out
+}
+
+priv fn value_of(name: str, mut sc: Scope, trail: Vec<str>) -> str fails { Invalid } {
+    if name.starts_with("$$") {
+        if sc.made(name) is .Some(v) { return v }
+        fail Invalid { why: "Vein does not know \"$name\". It can make $DYNAMIC." }
+    }
+    for p in sc.saved { if p.name == name { return p.value.clone() } }
+    let found: Option<str> = .None
+    for p in sc.vars { if p.name == name { found = .Some(p.value.clone()); break } }
+    let .Some(value) = found else { fail Invalid { why: "No variable named \"$name\". Add it to the environment, or to a folder around this request." } }
+    if !value.contains("{{") { return value }
+    let path = trail.clone()
+    path.push(name.clone())
+    if trail.contains(name) { fail Invalid { why: "The variable \"$name\" uses itself: ${std.text.join(path, " → ")}" } }
+    fill(value, mut sc, path)?
+}
+
+/// Adds `https://`, or `http://` for this machine, when the user left the scheme out.
+pub fn with_scheme(url: str) -> str {
+    if url.contains("://") { return url.clone() }
+    if url.starts_with("localhost") || url.starts_with("127.") || url.starts_with("[::1]") {
+        "http://$url"
+    } else {
+        "https://$url"
+    }
+}
+
+priv fn push_pairs(mut out: str, pairs: Vec<Pair>, mut sc: Scope, set: std.enc.PercentSet) fails { Invalid } {
+    let first = true
+    for p in pairs {
+        if !p.on || p.name.is_empty() { continue }
+        if !first { out.push("&") }
+        first = false
+        std.enc.push_percent(mut out, expand(p.name, mut sc)?, set)
+        out.push("=")
+        std.enc.push_percent(mut out, expand(p.value, mut sc)?, set)
+    }
+}
+
+/// The full address: variables filled in, scheme added, parameters appended.
+pub fn full_url(r: Request, mut sc: Scope) -> str fails { Invalid } {
+    let base = expand(r.url.trim(), mut sc)?
+    if base.is_empty() { fail Invalid { why: "Enter a URL first." } }
+    let url = with_scheme(base)
+    if (try url.find("#")) is .Ok(hash) { url = url[..hash].clone() }
+    let query: str = ""
+    let rows = r.params.clone()
+    if r.auth.kind is .ApiKey && r.auth.in_query { rows.push(key_row(r.auth)?) }
+    push_pairs(mut query, rows, mut sc, .Component)?
+    if query.is_empty() { return url }
+    if !url.contains("?") { url.push("?") } else if !url.ends_with("?") && !url.ends_with("&") { url.push("&") }
+    url.push(query)
+    url
+}
+
+pub fn method_of(name: str) -> http.Method {
+    match name {
+        "POST" => .Post
+        "PUT" => .Put
+        "PATCH" => .Patch
+        "DELETE" => .Delete
+        "HEAD" => .Head
+        "OPTIONS" => .Options
+        _ => .Get
+    }
+}
+
+priv fn put_header(mut h: http.ClientHeaders, name: str, value: str) fails { Invalid } {
+    if (try h.append(name, value)) is .Err(_) {
+        fail Invalid { why: "The header \"$name\" has a name or value that HTTP does not allow." }
+    }
+}
+
+/// The value of an `Authorization: Basic` header.
+pub fn basic(user: str, password: str) -> str {
+    let pair = "$user:$password"
+    let code = std.enc.base64_str(std.bytes.of_str(pair), .Standard)
+    "Basic $code"
+}
+
+priv fn key_row(a: Auth) -> Pair fails { Invalid } {
+    if a.key_name.trim().is_empty() { fail Invalid { why: "The API key needs a name, such as X-API-Key." } }
+    Pair { name: a.key_name.trim(), value: a.token.clone() }
+}
+
+/// Builds the request. A header the user wrote always wins over one Vein adds.
+pub fn compose(r: Request, mut sc: Scope) -> http.ClientRequest fails { Invalid } {
+    // A request file can hold any method. Sending another one in its place could do harm.
+    let known = false
+    for m in METHODS { if m == r.method { known = true } }
+    if !known { fail Invalid { why: "Vein cannot send the method \"${r.method}\"." } }
+    let req = http.ClientRequest.new(method_of(r.method), full_url(r, mut sc)?)
+    for p in r.headers {
+        if !p.on || p.name.trim().is_empty() { continue }
+        put_header(mut req.headers, expand(p.name.trim(), mut sc)?, expand(p.value, mut sc)?)?
+    }
+    match r.auth.kind {
+        // The caller resolves `Inherit` first.
+        .Inherit | .None => {}
+        .Bearer => if !req.headers.contains("Authorization") {
+            let token = expand(r.auth.token.trim(), mut sc)?
+            put_header(mut req.headers, "Authorization", "Bearer $token")?
+        }
+        .Basic => if !req.headers.contains("Authorization") {
+            let user = expand(r.auth.user, mut sc)?
+            let password = expand(r.auth.password, mut sc)?
+            put_header(mut req.headers, "Authorization", basic(user, password))?
+        }
+        .ApiKey => if !r.auth.in_query {
+            let row = key_row(r.auth)?
+            let name = expand(row.name, mut sc)?
+            let value = expand(row.value, mut sc)?
+            if !req.headers.contains(name) { put_header(mut req.headers, name, value)? }
+        }
+    }
+    let kind: str = match r.body_kind {
+        .None => ""
+        .Json => "application/json"
+        .Text => "text/plain; charset=utf-8"
+        .Form => "application/x-www-form-urlencoded"
+    }
+    if !kind.is_empty() {
+        let text: str = ""
+        if r.body_kind is .Form { push_pairs(mut text, r.form, mut sc, .Component)? } else { text = expand(r.body, mut sc)? }
+        if !req.headers.contains("Content-Type") { put_header(mut req.headers, "Content-Type", kind)? }
+        req = req.with_bytes_body(std.bytes.of_str(text))
+    }
+    if !req.headers.contains("User-Agent") { put_header(mut req.headers, "User-Agent", USER_AGENT)? }
+    if !req.headers.contains("Accept") { put_header(mut req.headers, "Accept", "*/*")? }
+    req
+}

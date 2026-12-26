@@ -1,0 +1,44 @@
+namespace vein
+
+priv fn given(url: str, header: str) -> Given { Given { url: url.clone(), headers: [header.clone()] } }
+
+test "a cookie goes back to its own site only" {
+    let all: Vec<Cookie> = []
+    take_cookies(mut all, given("https://api.shop.test/v1/login?x=1", "sid=abc; HttpOnly"), 100)
+    assert all == [Cookie { name: "sid", value: "abc", domain: "api.shop.test", path: "/v1", http_only: true }]
+    assert cookies_for(all, "https://api.shop.test/v1/me", 100) == "sid=abc"
+    assert cookies_for(all, "https://api.shop.test/v2", 100) == "" && cookies_for(all, "https://shop.test/v1/me", 100) == ""
+    assert cookies_for(all, "https://x.api.shop.test/v1/me", 100) == "" && cookies_for(all, "not a url", 100) == ""
+}
+
+test "domain, path, secure and order follow the rules" {
+    let all: Vec<Cookie> = []
+    take_cookies(mut all, given("https://api.shop.test/a", "wide=1; Domain=shop.test; Path=/; Secure"), 0)
+    take_cookies(mut all, given("https://api.shop.test/a", "deep=2; Path=/admin/tools"), 0)
+    take_cookies(mut all, given("https://api.shop.test/a", "evil=3; Domain=bank.test"), 0)
+    take_cookies(mut all, given("https://api.shop.test/a", "evil=3; Domain=test"), 0)
+    assert all.len() == 2 && !all[0].host_only && all[1].path == "/admin/tools"
+    assert cookies_for(all, "https://www.shop.test/", 0) == "wide=1" && cookies_for(all, "http://www.shop.test/", 0) == ""
+    assert cookies_for(all, "https://api.shop.test/admin/tools/x", 0) == "deep=2; wide=1"
+    // An insecure page cannot replace a secure cookie.
+    take_cookies(mut all, given("http://api.shop.test/", "wide=9; Domain=shop.test; Path=/"), 0)
+    assert all.len() == 2 && all[0].value == "1"
+}
+
+test "cookies are replaced, expire and are deleted by the server" {
+    let all: Vec<Cookie> = []
+    take_cookies(mut all, Given { url: "http://localhost:8080/", headers: ["a=1; Max-Age=50", "b=2", "a=3; Max-Age=60"] }, 100)
+    assert all.len() == 2 && all[1].name == "a" && all[1].value == "3" && all[1].expires == 160
+    assert cookies_for(all, "http://localhost:9/", 159).contains("a=3") && cookies_for(all, "http://localhost:9/", 160) == "b=2"
+    take_cookies(mut all, given("http://localhost:8080/", "b=; Expires=Thu, 01 Jan 1970 00:00:00 GMT"), 100)
+    assert all.len() == 1 && all[0].name == "a"
+    drop_expired(mut all, 160)
+    assert all.is_empty()
+}
+
+test "one site cannot fill the store" {
+    let all: Vec<Cookie> = []
+    take_cookies(mut all, given("https://other.test/", "keep=1"), 0)
+    for i in 0..60u64 { take_cookies(mut all, given("https://a.test/", "c$i=1"), 0) }
+    assert all.len() == 51 && all[0].name == "keep" && all[1].name == "c10"
+}

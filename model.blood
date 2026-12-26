@@ -1,0 +1,357 @@
+/// What Vein works on: folders of requests, and environments of variables. `files.blood` turns this
+/// into files and back.
+namespace vein
+
+/// Methods in menu order.
+pub const METHODS: [str; 7] = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"]
+
+/// One row of a name and value table. `on: false` keeps the row but does not use it.
+@derive(std.Json, Eq, Show)
+pub struct Pair {
+    pub name: str = ""
+    pub value: str = ""
+    pub on: bool = true
+    /// The value stays on this computer. It is never written to the workspace folder.
+    pub secret: bool = false
+}
+
+/// `Inherit` uses the auth of the nearest folder that sets one.
+@derive(std.Json, Eq, Show, Copy)
+pub enum AuthKind { Inherit, None, Bearer, Basic, ApiKey }
+
+@derive(std.Json, Eq, Show)
+pub struct Auth {
+    pub kind: AuthKind = .Inherit
+    /// The bearer token, or the value of the API key.
+    @std.Json(omit_empty) pub token: str = ""
+    @std.Json(omit_empty) pub user: str = ""
+    @std.Json(omit_empty) pub password: str = ""
+    /// The header or query parameter that carries the API key.
+    @std.Json(omit_empty) pub key_name: str = ""
+    pub in_query: bool = false
+}
+
+@derive(std.Json, Eq, Show, Copy)
+pub enum BodyKind { None, Json, Text, Form }
+
+@derive(Eq, Show)
+pub struct Request {
+    pub id: u64
+    /// The folder that holds it.
+    pub folder: u64 = 0
+    /// Its file name without `.json`. Empty until the first save.
+    pub file: str = ""
+    pub seq: u64 = 0
+    pub name: str = "New request"
+    pub method: str = "GET"
+    pub url: str = ""
+    pub params: Vec<Pair> = []
+    pub headers: Vec<Pair> = []
+    pub auth: Auth = Auth {}
+    pub body_kind: BodyKind = .None
+    pub body: str = ""
+    pub form: Vec<Pair> = []
+    /// Values to save from the response: a variable name, and where to find its value.
+    pub saves: Vec<Pair> = []
+}
+
+/// A folder of requests. One with `parent: 0` is a collection.
+@derive(Eq, Show)
+pub struct Folder {
+    pub id: u64
+    pub parent: u64 = 0
+    pub file: str = ""
+    pub seq: u64 = 0
+    pub name: str = "New folder"
+    pub open: bool = true
+    pub vars: Vec<Pair> = []
+    pub auth: Auth = Auth {}
+}
+
+@derive(Eq, Show)
+pub struct Environment {
+    pub file: str = ""
+    pub name: str
+    pub vars: Vec<Pair> = []
+}
+
+/// Folders and requests keep their order in the list. `seq` keeps it in the files.
+@derive(Eq, Show)
+pub struct Workspace {
+    pub next_id: u64 = 1
+    pub folders: Vec<Folder> = []
+    pub requests: Vec<Request> = []
+    pub environments: Vec<Environment> = []
+    /// `0` is "no environment"; `n` is `environments[n - 1]`.
+    pub active_env: u64 = 0
+    pub light: bool = false
+}
+
+/// What a new user sees: requests that work at once, and one variable in use.
+pub fn Workspace.starter() -> Workspace {
+    let w = Workspace {}
+    w.environments.push(Environment {
+        name: "Demo"
+        vars: [Pair { name: "base_url", value: "https://jsonplaceholder.typicode.com" }]
+    })
+    w.active_env = 1
+    let home = w.add_folder(0, Folder { id: 0, name: "Getting started" })
+    let _ = w.add(home, Request { id: 0, name: "Get a todo", url: "{{base_url}}/todos/1" })
+    let _ = w.add(home, Request {
+        id: 0
+        name: "Search comments"
+        url: "{{base_url}}/comments"
+        params: [Pair { name: "postId", value: "1" }]
+    })
+    let _ = w.add(home, Request {
+        id: 0
+        name: "Create a post"
+        method: "POST"
+        url: "{{base_url}}/posts"
+        body_kind: .Json
+        body: "{\n  \"title\": \"Hello from Vein\",\n  \"userId\": 1\n}"
+    })
+    w
+}
+
+priv fn Workspace.fresh_id(mut w: Workspace) -> u64 {
+    let id = w.next_id
+    w.next_id += 1
+    id
+}
+
+/// Adds `r` at the end of folder `at`, and returns its new id.
+pub fn Workspace.add(mut w: Workspace, at: u64, move r: Request) -> u64 {
+    let id = w.fresh_id()
+    r.id = id
+    r.folder = at
+    r.file = ""
+    r.seq = 1
+    for q in w.requests { if q.folder == at && q.seq >= r.seq { r.seq = q.seq + 1 } }
+    w.requests.push(move r)
+    id
+}
+
+/// Adds `f` at the end of folder `parent`, and returns its new id.
+pub fn Workspace.add_folder(mut w: Workspace, parent: u64, move f: Folder) -> u64 {
+    let id = w.fresh_id()
+    f.id = id
+    f.parent = parent
+    f.file = ""
+    f.seq = 1
+    for g in w.folders { if g.parent == parent && g.seq >= f.seq { f.seq = g.seq + 1 } }
+    w.folders.push(move f)
+    id
+}
+
+/// The place of request `id` in `requests`.
+pub fn Workspace.find(w: Workspace, id: u64) -> Option<u64> {
+    for i in 0..w.requests.len() { if w.requests[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// The place of folder `id` in `folders`.
+pub fn Workspace.find_folder(w: Workspace, id: u64) -> Option<u64> {
+    for i in 0..w.folders.len() { if w.folders[i].id == id { return .Some(i) } }
+    .None
+}
+
+pub fn Workspace.is_empty_folder(w: Workspace, id: u64) -> bool {
+    for r in w.requests { if r.folder == id { return false } }
+    for f in w.folders { if f.parent == id { return false } }
+    true
+}
+
+/// The first request as the sidebar shows them, or `0`.
+pub fn Workspace.first(w: Workspace) -> u64 {
+    for row in w.rows(true, "") { if !row.folder { return row.id } }
+    0
+}
+
+/// Folder `id` and the folders around it, nearest first.
+pub fn Workspace.chain(w: Workspace, id: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let at = id
+    while at != 0 && out.len() < w.folders.len() {
+        let .Some(i) = w.find_folder(at) else { break }
+        out.push(at)
+        at = w.folders[i].parent
+    }
+    out
+}
+
+/// One line of the sidebar.
+@derive(Copy, Eq, Show)
+pub struct SideRow { pub folder: bool, pub id: u64, pub at: u64, pub depth: u64 }
+
+/// The sidebar's lines in order. Closed folders hide their content, unless `all` is set. With a
+/// `needle`, only requests that contain it and their folders stay.
+pub fn Workspace.rows(w: Workspace, all: bool, needle: str) -> Vec<SideRow> {
+    let out: Vec<SideRow> = []
+    w.push_rows(0, 0, all || !needle.is_empty(), needle.lower(), mut out)
+    out
+}
+
+priv fn Workspace.push_rows(w: Workspace, parent: u64, depth: u64, all: bool, needle: str, mut out: Vec<SideRow>) {
+    for i in 0..w.folders.len() {
+        if w.folders[i].parent != parent { continue }
+        let mark = out.len()
+        out.push(SideRow { folder: true, id: w.folders[i].id, at: i, depth })
+        if all || w.folders[i].open { w.push_rows(w.folders[i].id, depth + 1, all, needle, mut out) }
+        // While searching, a folder without a match is noise.
+        if !needle.is_empty() && out.len() == mark + 1 && !w.folders[i].name.lower().contains(needle) {
+            let _ = try out.pop()
+        }
+    }
+    for i in 0..w.requests.len() {
+        if w.requests[i].folder != parent { continue }
+        if !needle.is_empty() && !w.requests[i].name.lower().contains(needle) && !w.requests[i].url.lower().contains(needle) { continue }
+        out.push(SideRow { folder: false, id: w.requests[i].id, at: i, depth })
+    }
+}
+
+/// The variables a request in `folder` can use. The first one with a name wins, so the order is:
+/// folders from the nearest out, the environment, then the collection. Saved values go before all
+/// of them; `saved_now` gives those.
+pub fn Workspace.vars(w: Workspace, folder: u64) -> Vec<Pair> {
+    let out: Vec<Pair> = []
+    let chain = w.chain(folder)
+    for k in 0..chain.len() {
+        if k + 1 == chain.len() { break }
+        if w.find_folder(chain[k]) is .Some(i) { push_on(mut out, w.folders[i].vars) }
+    }
+    if w.active_env > 0 && w.active_env <= w.environments.len() { push_on(mut out, w.environments[w.active_env - 1].vars) }
+    if chain.len() > 0 && w.find_folder(chain[chain.len() - 1]) is .Some(i) { push_on(mut out, w.folders[i].vars) }
+    out
+}
+
+/// The saved values of the active environment.
+pub fn Workspace.saved_now(w: Workspace, saved: Vec<Saved>) -> Vec<Pair> {
+    let out: Vec<Pair> = []
+    let env = w.env_name()
+    for s in saved { if s.env == env { out.push(Pair { name: s.name.clone(), value: s.value.clone() }) } }
+    out
+}
+
+priv fn push_on(mut out: Vec<Pair>, rows: Vec<Pair>) {
+    for p in rows { if p.on && !p.name.trim().is_empty() { out.push(p.clone()) } }
+}
+
+pub fn Workspace.env_name(w: Workspace) -> str {
+    if w.active_env == 0 || w.active_env > w.environments.len() { return "" }
+    w.environments[w.active_env - 1].name.clone()
+}
+
+/// The auth that `own` means for something in `folder`: its own, or the nearest folder's.
+pub fn Workspace.auth_for(w: Workspace, folder: u64, own: Auth) -> Auth {
+    if !(own.kind is .Inherit) { return own.clone() }
+    for id in w.chain(folder) {
+        if w.find_folder(id) is .Some(i) && !(w.folders[i].auth.kind is .Inherit) { return w.folders[i].auth.clone() }
+    }
+    Auth { kind: .None }
+}
+
+/// The name of the folder that `folder` takes its auth from, or `""`.
+pub fn Workspace.auth_source(w: Workspace, folder: u64) -> str {
+    for id in w.chain(folder) {
+        if w.find_folder(id) is .Some(i) && !(w.folders[i].auth.kind is .Inherit) { return w.folders[i].name.clone() }
+    }
+    ""
+}
+
+/// Whether item `id` can move into folder `to`. `0` is the top level, which only holds folders.
+pub fn Workspace.can_move(w: Workspace, id: u64, to: u64) -> bool {
+    if to != 0 && w.find_folder(to) is .None { return false }
+    if w.find(id) is .Some(i) { return to != 0 && w.requests[i].folder != to }
+    let .Some(i) = w.find_folder(id) else { return false }
+    // A folder cannot go inside itself.
+    w.folders[i].parent != to && !w.chain(to).contains(id)
+}
+
+/// Moves item `id` to the end of folder `to`. The caller checks `can_move` first.
+pub fn Workspace.move_to(mut w: Workspace, id: u64, to: u64) {
+    if !w.can_move(id, to) { return }
+    let seq: u64 = 1
+    if w.find(id) is .Some(i) {
+        for q in w.requests { if q.folder == to && q.seq >= seq { seq = q.seq + 1 } }
+        let r = w.requests[i].clone()
+        let _ = try w.requests.remove(i)
+        r.folder = to
+        r.file = ""
+        r.seq = seq
+        w.requests.push(move r)
+    } else if w.find_folder(id) is .Some(i) {
+        for g in w.folders { if g.parent == to && g.seq >= seq { seq = g.seq + 1 } }
+        let f = w.folders[i].clone()
+        let _ = try w.folders.remove(i)
+        f.parent = to
+        f.file = ""
+        f.seq = seq
+        w.folders.push(move f)
+    }
+}
+
+/// Moves item `id` one place up or down among its neighbours. Says whether it moved.
+pub fn Workspace.shift(mut w: Workspace, id: u64, up: bool) -> bool {
+    let group: Vec<u64> = []
+    if w.find(id) is .Some(i) {
+        let parent = w.requests[i].folder
+        for k in 0..w.requests.len() { if w.requests[k].folder == parent { group.push(k) } }
+        let .Some((a, b)) = neighbours(group, i, up) else { return false }
+        for n in 0..group.len() { w.requests[group[n]].seq = n + 1 }
+        let first = w.requests[a].clone()
+        let second = w.requests[b].clone()
+        let seq = first.seq
+        first.seq = second.seq
+        second.seq = seq
+        w.requests[a] = move second
+        w.requests[b] = move first
+        return true
+    }
+    let .Some(i) = w.find_folder(id) else { return false }
+    let parent = w.folders[i].parent
+    for k in 0..w.folders.len() { if w.folders[k].parent == parent { group.push(k) } }
+    let .Some((a, b)) = neighbours(group, i, up) else { return false }
+    for n in 0..group.len() { w.folders[group[n]].seq = n + 1 }
+    let first = w.folders[a].clone()
+    let second = w.folders[b].clone()
+    let seq = first.seq
+    first.seq = second.seq
+    second.seq = seq
+    w.folders[a] = move second
+    w.folders[b] = move first
+    true
+}
+
+priv fn neighbours(group: Vec<u64>, at: u64, up: bool) -> Option<(u64, u64)> {
+    for n in 0..group.len() {
+        if group[n] != at { continue }
+        if up { return if n == 0 { .None } else { .Some((group[n - 1], at)) } }
+        return if n + 1 == group.len() { .None } else { .Some((at, group[n + 1])) }
+    }
+    .None
+}
+
+/// Removes request `id`, or folder `id` with everything in it. Returns the ids that are gone.
+pub fn Workspace.remove(mut w: Workspace, id: u64) -> Vec<u64> {
+    let gone: Vec<u64> = []
+    if w.find(id) is .Some(i) {
+        let _ = try w.requests.remove(i)
+        gone.push(id)
+        return gone
+    }
+    let kept: Vec<Folder> = []
+    for f in w.folders { if w.chain(f.id).contains(id) { gone.push(f.id) } else { kept.push(f.clone()) } }
+    let left: Vec<Request> = []
+    let lost: Vec<u64> = []
+    for r in w.requests { if gone.contains(r.folder) { lost.push(r.id) } else { left.push(r.clone()) } }
+    w.folders = move kept
+    w.requests = move left
+    for r in lost { gone.push(r) }
+    gone
+}
+
+/// A value taken from a response. It belongs to one environment, so a token from a test server
+/// never goes to a live one.
+@derive(std.Json, Eq, Show)
+pub struct Saved { pub env: str, pub name: str, pub value: str }

@@ -1,0 +1,365 @@
+/// Reads and writes Vein's data:
+///
+///     workspace/       the requests, safe to put in Git (see files.blood)
+///     local.json       this computer's own data: secrets, theme, open folders
+///     history/         earlier responses (see history.blood)
+///     replaced/        copies of files that another program changed before Vein wrote them
+namespace vein
+
+/// `$VEIN_HOME`, or the usual settings folder of each system.
+pub fn data_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("VEIN_HOME") is .Some(d) && !d.is_empty() { return d.clone() }
+    let home = std.sys.Env.var("HOME") ?? "."
+    let os = std.os.target_os()
+    if os == 2 { return std.path.join(std.sys.Env.var("APPDATA") ?? ".", "Vein") }
+    if os == 1 { return std.path.join(home, "Library/Application Support/Vein") }
+    std.path.join(std.sys.Env.var("XDG_CONFIG_HOME") ?? std.path.join(home, ".config"), "vein")
+}
+
+/// What stays on this computer.
+@derive(std.Json, Eq, Show)
+pub struct Local {
+    pub version: u64 = 2
+    pub light: bool = false
+    /// The file name of the environment in use, or `""`.
+    pub env: str = ""
+    /// The path of the open request.
+    pub current: str = ""
+    /// Paths of closed folders.
+    pub closed: Vec<str> = []
+    pub secrets: Map<str, str> = Map.new()
+    pub saved: Vec<Saved> = []
+    pub cookies: Vec<Cookie> = []
+    /// The size of the window, or `0`.
+    pub width: u64 = 0
+    pub height: u64 = 0
+}
+
+/// What the app keeps beside the workspace.
+pub struct Extra { pub current: u64 = 0, pub saved: Vec<Saved> = [], pub cookies: Vec<Cookie> = [], pub w: f32 = 0.0, pub h: f32 = 0.0 }
+
+/// What Vein last saw in a file, and what Vein itself would write for it. A file is only written
+/// when the second one changes, so opening a workspace never reformats it.
+priv struct Known { disk: str, ours: str }
+
+pub struct Store {
+    pub dir: str
+    /// Set when saving could lose the only copy of something.
+    pub locked: bool = false
+    priv known: Map<str, Known> = Map.new()
+    /// Files that could not be read. They are left alone.
+    pub bad: Vec<str> = []
+    priv local: str = ""
+    /// Every secret by its key, also those of files that are missing for now, such as on another
+    /// Git branch.
+    priv secrets: Map<str, str> = Map.new()
+}
+
+/// The open workspace and what the user must know about it.
+pub struct Loaded { pub ws: Workspace, pub local: Local = Local {}, pub why: str = "" }
+
+priv fn Store.root(s: Store) -> str { std.path.join(s.dir, "workspace") }
+priv fn Store.at(s: Store, path: str) -> str { std.path.join(s.root(), path) }
+
+/// Deeper folders are ignored, so a strange disk layout cannot trap the reader.
+priv const DEEPEST: u64 = 16
+
+/// Every `.json` file below `root`, with its path relative to it. Hidden entries and links are skipped.
+priv fn read_tree(root: str) -> Vec<File> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<File> = []
+    let queue: Vec<(str, u64)> = [("", 0)]
+    let at: u64 = 0
+    while at < queue.len() {
+        let (dir, depth) = (queue[at].0.clone(), queue[at].1)
+        at += 1
+        let full = if dir.is_empty() { root.clone() } else { std.path.join(root, dir) }
+        for e in std.sys.Fs.list(full)? {
+            if e.name.starts_with(".") { continue }
+            let path = if dir.is_empty() { e.name.clone() } else { "$dir/${e.name}" }
+            if e.kind is .Dir {
+                if depth < DEEPEST { queue.push((path, depth + 1)) }
+            } else if e.kind is .File && e.name.ends_with(".json") {
+                // Text that is not UTF-8 fails to parse later, and is reported there.
+                let bytes = std.sys.Fs.read(std.path.join(root, path))?
+                out.push(File { path, text: std.text.from_utf8_slice(bytes) ?? "not text" })
+            }
+        }
+    }
+    out
+}
+
+priv fn exists(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? true }
+
+/// Copies `path` to `to`. Says whether the copy is safe.
+priv fn copy_aside(path: str, to: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.write(to, std.sys.Fs.read(path)?)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+/// Opens the data folder, and moves the data of Vein 0.1 over when needed.
+pub fn open_store(dir: str) -> (Store, Loaded) needs { std.sys.Fs } {
+    let s = Store { dir: dir.clone() }
+    let local = Local {}
+    let why: str = ""
+    let local_path = std.path.join(dir, "local.json")
+    if exists(local_path) {
+        let text: str = std.sys.Fs.read_text(local_path) ?? ""
+        let got: Option<Local> = try std.json.decode<Local>(text)
+        if got is .Some(l) {
+            local = l.clone()
+            s.local = text
+        } else {
+            let kept = std.path.join(dir, "local.damaged.json")
+            if copy_aside(local_path, kept) { why = "Could not read your saved secrets. A copy is in $kept" } else {
+                s.locked = true
+                why = "Could not read $local_path. Changes will not be saved."
+            }
+        }
+    }
+    if !exists(s.root()) {
+        let old = std.path.join(dir, "workspace.json")
+        if !exists(old) { return (move s, Loaded { ws: Workspace.starter(), local, why }) }
+        return s.migrate(old, why)
+    }
+    match try read_tree(s.root()) {
+        .Err(e) => {
+            s.locked = true
+            (move s, Loaded { ws: Workspace.starter(), local, why: "Could not read ${e.path}. Changes will not be saved." })
+        }
+        .Ok(files) => {
+            let ws = s.take_in(files, local)
+            if !s.bad.is_empty() { why = bad_note(s.bad) }
+            (move s, Loaded { ws, local, why })
+        }
+    }
+}
+
+priv fn bad_note(bad: Vec<str>) -> str {
+    if bad.len() == 1 { "Could not read ${bad[0]}. The file is not changed." } else {
+        "Could not read ${bad.len()} files, such as ${bad[0]}. They are not changed."
+    }
+}
+
+/// Makes `files` the known state, and returns the workspace in them.
+priv fn Store.take_in(mut s: Store, files: Vec<File>, local: Local) -> Workspace {
+    let got = open_files(files, local.secrets)
+    let ws = got.ws.clone()
+    s.bad = got.bad.clone()
+    s.secrets = local.secrets.clone()
+    s.known = Map.new()
+    for f in files { if !s.bad.contains(f.path) { s.known.insert(f.path.clone(), Known { disk: f.text.clone(), ours: "" }) } }
+    apply_local(mut ws, local)
+    let named = ws.clone()
+    named.name_files(s.bad)
+    let ignored: Map<str, str> = Map.new()
+    for f in named.to_files(mut ignored) {
+        if s.known.get_view(f.path) is .Some(k) { s.known.insert(f.path.clone(), Known { disk: k.disk.clone(), ours: f.text.clone() }) }
+    }
+    ws
+}
+
+priv fn apply_local(mut w: Workspace, local: Local) {
+    w.light = local.light
+    w.active_env = 0
+    for i in 0..w.environments.len() { if w.environments[i].file == local.env { w.active_env = i + 1 } }
+    for i in 0..w.folders.len() { w.folders[i].open = !local.closed.contains(w.dir_of(w.folders[i].id)) }
+    if w.folders.is_empty() { let _ = w.add_folder(0, Folder { id: 0, name: "My collection" }) }
+}
+
+/// Moves a Vein 0.1 file into the new layout. The new folder appears in one step at the end, and
+/// the old file is kept, so a crash at any point loses nothing.
+priv fn Store.migrate(move s: Store, old: str, move why: str) -> (Store, Loaded) needs { std.sys.Fs } {
+    let got: Option<Workspace> = try parse_old(std.sys.Fs.read_text(old) ?? "")
+    let .Some(found) = got else {
+        let kept = std.path.join(s.dir, "workspace.damaged.json")
+        if copy_aside(old, kept) {
+            return (move s, Loaded { ws: Workspace.starter(), why: "Could not read your old workspace. A copy is in $kept" })
+        }
+        s.locked = true
+        return (move s, Loaded { ws: Workspace.starter(), why: "Could not read $old. Changes will not be saved." })
+    }
+    let ws = found.clone()
+    ws.name_files([])
+    let local = local_of(ws, Extra {})
+    let done: Result<Vec<File>, std.sys.IoError> = try {
+        let fresh = std.path.join(s.dir, "workspace.new")
+        std.sys.Fs.remove_tree(fresh)?
+        let secrets: Map<str, str> = Map.new()
+        for f in ws.to_files(mut secrets) { put(std.path.join(fresh, f.path), f.text)? }
+        s.put_local(local)?
+        std.sys.Fs.make_dir_all(fresh)?
+        std.sys.Fs.rename(fresh, s.root())?
+        read_tree(s.root())?
+    }
+    let files: Vec<File> = []
+    match done {
+        .Ok(got) => files = got.clone()
+        .Err(e) => {
+            s.locked = true
+            return (move s, Loaded { ws, local, why: "Could not update your workspace (${e.path}). Changes will not be saved." })
+        }
+    }
+    let back = s.take_in(files, local)
+    // The old file has done its job. If this fails, it stays and is ignored from now on.
+    let _ = copy_aside(old, std.path.join(s.dir, "workspace.v1.json")) && (try std.sys.Fs.remove(old)) is .Ok(_)
+    (move s, Loaded { ws: back, local, why })
+}
+
+/// What this computer keeps about `w`. Call `name_files` first.
+pub fn local_of(w: Workspace, x: Extra) -> Local {
+    let l = Local { light: w.light, current: w.path_of(x.current), saved: x.saved.clone(), cookies: x.cookies.clone(), width: x.w.to_u64(), height: x.h.to_u64() }
+    if w.active_env > 0 { l.env = w.environments[w.active_env - 1].file.clone() }
+    for f in w.folders { if !f.open { l.closed.push(w.dir_of(f.id)) } }
+    let _ = w.to_files(mut l.secrets)
+    l
+}
+
+priv fn put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if (try std.path.parent(path)) is .Ok(up) { std.sys.Fs.make_dir_all(up)? }
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(text))?
+}
+
+priv fn Store.put_local(mut s: Store, local: Local) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let text = std.json.format_pretty(std.json.encode(local)) ?? ""
+    if text == s.local || text.is_empty() { return }
+    put(std.path.join(s.dir, "local.json"), text)?
+    s.local = move text
+}
+
+/// Saves what changed. Returns a message when another program had changed a file that Vein had to
+/// write: its version is kept in `replaced`.
+pub fn Store.save(mut s: Store, mut w: Workspace, x: Extra) -> str
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    if s.locked { return "" }
+    w.name_files(s.bad)
+    // Secrets first: the files below leave them out.
+    let local = local_of(w, x)
+    let ignored: Map<str, str> = Map.new()
+    // An unreadable file stays as it is until someone repairs it.
+    let files = w.to_files(mut ignored).filter { f => !s.bad.contains(f.path) }
+    let live: Set<str> = Set.new()
+    for f in files { let _ = live.insert(f.path.clone()) }
+    for key in s.secrets.keys_view() {
+        let .Ok(cut) = (try key.find("#")) else { continue }
+        let path = key[..cut].clone()
+        // Only the user can drop a secret: by changing its item, or by removing it here.
+        if live.contains(path) || s.known.contains(path) { continue }
+        if s.secrets.lookup(key) is .Some(v) { local.secrets.insert(key.clone(), v) }
+    }
+    s.put_local(local)?
+    s.secrets = local.secrets.clone()
+    let clashes: u64 = 0
+    for f in files {
+        if s.known.get_view(f.path) is .Some(k) && k.ours == f.text { continue }
+        // Windows and macOS see `API` and `api` as one file, so the old one must go first.
+        for p in s.paths() {
+            if p == f.path || live.contains(p) || p.lower() != f.path.lower() { continue }
+            if s.set_aside(p, "")? { clashes += 1 }
+            if exists(s.at(p)) { std.sys.Fs.remove(s.at(p))? }
+            let _ = s.known.remove(p)
+        }
+        if s.set_aside(f.path, f.text)? { clashes += 1 }
+        put(s.at(f.path), f.text)?
+        s.known.insert(f.path.clone(), Known { disk: f.text.clone(), ours: f.text.clone() })
+    }
+    // Old names go last, so a crash leaves a file twice and never zero times.
+    let gone: Vec<str> = []
+    for p in s.paths() { if !live.contains(p) { gone.push(p.clone()) } }
+    for p in gone {
+        if s.set_aside(p, "")? { clashes += 1 }
+        if exists(s.at(p)) { std.sys.Fs.remove(s.at(p))? }
+        let _ = s.known.remove(p)
+        s.drop_empty(p)
+    }
+    if clashes == 0 { return "" }
+    "Another program had changed $clashes file(s). Its version is in ${std.path.join(s.dir, "replaced")}"
+}
+
+priv fn Store.paths(s: Store) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in s.known.keys_view() { out.push(p.clone()) }
+    out
+}
+
+/// Copies the file at `path` aside when it holds something Vein has not seen. Says whether it did.
+priv fn Store.set_aside(mut s: Store, path: str, next: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let full = s.at(path)
+    if !std.sys.Fs.exists(full)? { return false }
+    let now = std.sys.Fs.read(full)?
+    let text = std.text.from_utf8_slice(now) ?? ""
+    if text == next && !next.is_empty() { return false }
+    if s.known.get_view(path) is .Some(k) && k.disk == text { return false }
+    let base = path.replace("/", "-")
+    let n: u64 = 1
+    while std.sys.Fs.exists(std.path.join(s.dir, "replaced/$n-$base"))? { n += 1 }
+    let to = std.path.join(s.dir, "replaced/$n-$base")
+    if (try std.path.parent(to)) is .Ok(up) { std.sys.Fs.make_dir_all(up)? }
+    std.sys.Fs.write(to, now)?
+    true
+}
+
+/// Removes the folders around a removed file while they are empty.
+priv fn Store.drop_empty(s: Store, path: str) needs { std.sys.Fs } {
+    let dir = path.clone()
+    loop {
+        let .Ok(up) = (try std.path.parent(dir)) else { return }
+        dir = up.clone()
+        if dir.is_empty() || dir == "." || dir == "collections" || dir == "environments" { return }
+        let .Ok(left) = (try std.sys.Fs.list(s.at(dir))) else { return }
+        if !left.is_empty() { return }
+        if (try std.sys.Fs.remove(s.at(dir))) is .Err(_) { return }
+    }
+}
+
+/// Reads the workspace again when another program changed it, such as after `git pull`. Items
+/// that kept their path keep their id, so the open request and its response stay.
+pub fn Store.refresh(mut s: Store, w: Workspace, x: Extra) -> Option<Loaded> needs { std.sys.Fs } {
+    if s.locked || !exists(s.root()) { return .None }
+    let .Ok(files) = (try read_tree(s.root())) else { return .None }
+    let same = true
+    let seen: u64 = 0
+    for f in files {
+        if s.bad.contains(f.path) {
+            // Still broken files are skipped. A repaired one is news.
+            if (try std.json.format_pretty(f.text)) is .Ok(_) { same = false }
+            continue
+        }
+        seen += 1
+        if s.known.get_view(f.path) is .Some(k) && k.disk == f.text { continue }
+        same = false
+    }
+    if same && seen == s.known.len() { return .None }
+    let local = local_of(w, x)
+    local.secrets = s.secrets.clone()
+    let next = s.take_in(files, local)
+    keep_ids(mut next, w)
+    .Some(Loaded { ws: next, local, why: if s.bad.is_empty() { "Reloaded files that changed on disk" } else { bad_note(s.bad) } })
+}
+
+/// Gives the items of `w` the ids that the same paths had in `old`.
+priv fn keep_ids(mut w: Workspace, old: Workspace) {
+    let ids: Map<str, u64> = Map.new()
+    for f in old.folders { ids.insert(old.path_of(f.id), f.id) }
+    for r in old.requests { ids.insert(old.path_of(r.id), r.id) }
+    let next = std.num.max(old.next_id, w.next_id)
+    let swaps: Map<u64, u64> = Map.new()
+    for f in w.folders { swaps.insert(f.id, ids.lookup(w.path_of(f.id)) ?? 0) }
+    for r in w.requests { swaps.insert(r.id, ids.lookup(w.path_of(r.id)) ?? 0) }
+    let keys: Vec<u64> = []
+    for k in swaps.keys_view() { keys.push(k) }
+    for k in keys { if swaps.lookup(k) == .Some(0) { swaps.insert(k, next); next += 1 } }
+    for i in 0..w.folders.len() {
+        w.folders[i].id = swaps.lookup(w.folders[i].id) ?? 0
+        w.folders[i].parent = swaps.lookup(w.folders[i].parent) ?? 0
+    }
+    for i in 0..w.requests.len() {
+        w.requests[i].id = swaps.lookup(w.requests[i].id) ?? 0
+        w.requests[i].folder = swaps.lookup(w.requests[i].folder) ?? 0
+    }
+    w.next_id = next
+}
+
+/// The request with this path, or `0`.
+pub fn Workspace.id_at(w: Workspace, path: str) -> u64 {
+    for r in w.requests { if w.path_of(r.id) == path { return r.id } }
+    0
+}

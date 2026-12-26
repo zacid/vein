@@ -1,0 +1,151 @@
+/// Draws an `Area`: rows of coloured text, the selection, the caret and a scroll bar.
+namespace vein
+
+priv const PAD: f32 = 8.0
+priv const BAR_W: f32 = 14.0
+
+/// A pointer position as a grid row and column. The column is the nearest gap between letters.
+priv fn cell_at(e: ui.InputEvent, cell: f32) -> (i64, u64) {
+    let row = std.f32.floor((e.y - PAD) / LINE).to_i64()
+    let col = std.f32.round((e.x - PAD) / cell)
+    (row, if col < 0.0 { 0 } else { col.to_u64() })
+}
+
+/// What an input event means for the area, if it uses the event.
+priv fn area_event(e: ui.InputEvent, a: Area, cell: f32) -> Option<AreaEvent> {
+    let share = (e.y - PAD) / std.num.max(e.rect.h - PAD * 2.0, 1.0)
+    match e.kind {
+        .Down { button, clicks } => {
+            if !(button is .Left) { return .None }
+            if a.max_top() > 0 && e.x > e.rect.w - BAR_W { return .Some(.Bar { at: share, start: true }) }
+            let (row, col) = cell_at(e, cell)
+            .Some(.Press { row: if row < 0 { 0 } else { row.to_u64() }, col, clicks, extend: e.mods.shift })
+        }
+        .Move => {
+            if !a.held { return .None }
+            if a.is_dragging_bar() { return .Some(.Bar { at: share, start: false }) }
+            let (row, col) = cell_at(e, cell)
+            .Some(.Drag { row, col })
+        }
+        .Up { .. } => .Some(.Release)
+        .Cancel => .Some(.Release)
+        .Wheel { dy, .. } => if a.max_top() == 0 { .None } else { .Some(.Wheel { rows: dy / LINE }) }
+        .Key { key, .. } => if takes(a.read_only, key, e.mods) { .Some(.Key { key, mods: e.mods }) } else { .None }
+        .Text { text } => if a.read_only { .None } else { .Some(.Text { text: text.clone() }) }
+        _ => .None
+    }
+}
+
+priv fn ink_color(ink: Ink, p: Palette) -> ui.Color {
+    match ink {
+        .Plain => p.t.text
+        .Key => p.key
+        .Text => p.string
+        .Number => p.number
+        .Word => p.word
+        .Mark => p.t.muted
+    }
+}
+
+/// The marks of a search in one row. The current one has the selection too.
+priv fn draw_hits(mut v: ui.View<Msg>, a: Area, ix: u64, cell: f32, p: Palette) {
+    let row = a.rows[ix]
+    let hits = a.hits_near(row.from, row.to)
+    if hits.is_empty() { return }
+    let on = v.style(ui.Style { bg: .Some(p.t.accent.with_alpha(0.22)), radius: 2.0 })
+    v.row("hits", ui.Box { h: .Fill }) { mut v =>
+        let at: u64 = 0
+        for k in 0..hits.len() {
+            let c0 = a.col_of(ix, std.num.max(hits[k].from, row.from))
+            let c1 = a.col_of(ix, std.num.min(hits[k].to, row.to))
+            v.row_ix(k, ui.Box { w: .Fixed((c1 - at).to_f32() * cell), h: .Fill }) { mut v =>
+                v.spacer("x", .Fixed((c0 - at).to_f32() * cell), .Fill)
+                v.rect("on", ui.Box { h: .Fill, style: on })
+            }
+            at = c1
+        }
+    }
+}
+
+/// One row: its selection, its text and the caret when it is here.
+priv fn draw_row(mut v: ui.View<Msg>, a: Area, ix: u64, cell: f32, p: Palette) {
+    let row = a.rows[ix]
+    let from = a.from()
+    let to = a.to()
+    if from < to && from <= row.to && to > row.from {
+        let c0 = a.col_of(ix, std.num.max(from, row.from))
+        let c1 = a.col_of(ix, std.num.min(to, row.to)) + (if to > row.to { 1 } else { 0 })
+        let on = v.style(ui.Style { bg: .Some(p.t.accent.with_alpha(0.30)) })
+        v.row("sel", ui.Box { h: .Fill }) { mut v =>
+            v.spacer("x", .Fixed(c0.to_f32() * cell), .Fill)
+            v.rect("on", ui.Box { w: .Fixed((c1 - c0).to_f32() * cell), h: .Fill, style: on })
+        }
+    }
+    draw_hits(mut v, a, ix, cell, p)
+    let font = ui.Font.sized(MONO, ui.FACE_MONO)
+    v.row("text", ui.Box { h: .Fill, align: .Center }) { mut v =>
+        if a.json {
+            let runs = spans(a.text, row)
+            for i in 0..runs.len() {
+                let r = runs[i]
+                let ink = v.style(ui.Style { font, color: .Some(ink_color(r.ink, p)) })
+                let w = (a.col_of(ix, r.to) - a.col_of(ix, r.from)).to_f32() * cell
+                v.stack_ix(i, ui.Box { w: .Fixed(w), h: .Hug }) { mut v => v.text("t", a.text[r.from..r.to], ink) }
+            }
+        } else {
+            let ink = v.style(ui.Style { font, color: .Some(p.t.text) })
+            v.text("t", a.text[row.from..row.to], ink)
+        }
+    }
+    if !a.read_only && a.row_of(a.caret) == ix {
+        let caret = v.style(ui.Style { bg: .Some(p.t.text) })
+        v.row("caret", ui.Box { h: .Fill }) { mut v =>
+            v.spacer("x", .Fixed(a.col_of(ix, a.caret).to_f32() * cell), .Fill)
+            v.rect("on", ui.Box { w: .Fixed(1.5), h: .Fill, style: caret })
+        }
+    }
+}
+
+pub fn draw_area(mut v: ui.View<Msg>, key: str, hint: str, a: Area, pane: Pane, h: f32, p: Palette) {
+    let font = ui.Font.sized(MONO, ui.FACE_MONO)
+    let cell = v.measure_text("0000000000", font) / 10.0
+    let id = v.scope_id().child(key)
+    let frame = v.style(ui.Style {
+        bg: .Some(p.t.bg), border_w: 1.0, border: .Some(p.t.border), radius: 8.0, clip_children: true, focus_for: id
+    })
+    let inset = v.style(ui.Style { pad: ui.Insets.all(PAD) })
+    v.stack(key, ui.Box { h: .Fixed(h), style: frame }) { mut v =>
+        v.col("rows", ui.Box { h: .Fill, style: inset }) { mut v =>
+            for n in 0..a.view {
+                if a.top + n >= a.rows.len() { break }
+                v.stack_ix(n, ui.Box { h: .Fixed(LINE) }) { mut v =>
+                    if a.text.is_empty() && !a.read_only {
+                        let ink = v.style(ui.Style { font, color: .Some(p.t.subtle) })
+                        v.text("hint", hint, ink)
+                    }
+                    draw_row(mut v, a, a.top + n, cell, p)
+                }
+            }
+        }
+        if a.max_top() > 0 {
+            let room = h - PAD * 2.0
+            let thumb = std.num.max(room * a.view.to_f32() / a.rows.len().to_f32(), 24.0)
+            let down = (room - thumb) * a.top.to_f32() / a.max_top().to_f32()
+            let ink = v.style(ui.Style { bg: .Some(p.t.subtle.with_alpha(0.55)), radius: 3.0 })
+            let edge = v.style(ui.Style { pad: ui.Insets { left: 0.0, top: PAD, right: 4.0, bottom: PAD } })
+            v.row("bar", ui.Box { h: .Fill, style: edge }) { mut v =>
+                v.space()
+                v.col("track", ui.Box { w: .Fixed(6.0), h: .Fill }) { mut v =>
+                    v.spacer("y", .Fill, .Fixed(down))
+                    v.rect("thumb", ui.Box { h: .Fixed(thumb), style: ink })
+                }
+            }
+        }
+    }
+    v.on_input { move e =>
+        match area_event(e, a, cell) {
+            .Some(ev) => .Send(.Edit { pane, ev: ev.clone() })
+            .None => .Pass
+        }
+    }
+}

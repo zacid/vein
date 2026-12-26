@@ -1,0 +1,77 @@
+namespace vein
+
+priv fn tree() -> (Workspace, u64, u64, u64, u64) {
+    let w = Workspace {}
+    let api = w.add_folder(0, Folder { id: 0, name: "API", vars: [Pair { name: "v", value: "collection" }, Pair { name: "c", value: "c" }], auth: Auth { kind: .Bearer, token: "top" } })
+    let users = w.add_folder(api, Folder { id: 0, name: "Users" })
+    let admin = w.add_folder(users, Folder { id: 0, name: "Admin", vars: [Pair { name: "v", value: "folder" }] })
+    let r = w.add(admin, Request { id: 0, name: "List", url: "/admins" })
+    let _ = w.add(api, Request { id: 0, name: "Ping", url: "/ping" })
+    w.environments.push(Environment { name: "Dev", vars: [Pair { name: "v", value: "env" }, Pair { name: "off", value: "x", on: false }] })
+    w.active_env = 1
+    (w, api, users, admin, r)
+}
+
+priv fn value(vars: Vec<Pair>, name: str) -> str {
+    for p in vars { if p.name == name { return p.value.clone() } }
+    "?"
+}
+
+test "the nearest variable wins, and saved values belong to one environment" {
+    let (w, api, users, admin, _) = tree()
+    assert value(w.vars(admin), "v") == "folder"
+    assert value(w.vars(users), "v") == "env"
+    assert value(w.vars(users), "c") == "c" && value(w.vars(users), "off") == "?"
+    let saved = [Saved { env: "Live", name: "v", value: "live" }, Saved { env: "Dev", name: "v", value: "dev" }].to_vec()
+    assert w.saved_now(saved) == [Pair { name: "v", value: "dev" }]
+    w.active_env = 0
+    assert w.saved_now(saved).is_empty()
+    assert value(w.vars(admin), "v") == "folder" && value(w.vars(api), "v") == "collection"
+}
+
+test "auth comes from the nearest folder that sets one" {
+    let (w, api, _, admin, _) = tree()
+    assert w.auth_for(admin, Auth {}).token == "top" && w.auth_source(admin) == "API"
+    assert w.auth_for(admin, Auth { kind: .None }).kind is .None
+    w.folders[2].auth = Auth { kind: .None }
+    assert w.auth_for(admin, Auth {}).kind is .None && w.auth_for(api, Auth {}).kind is .Bearer
+}
+
+test "the sidebar shows open folders, and a search shows matches with their folders" {
+    let (w, api, users, admin, r) = tree()
+    let all = w.rows(false, "")
+    assert all.len() == 5 && all[0].id == api && all[3].id == r && all[3].depth == 3 && all[4].depth == 1
+    w.folders[0].open = false
+    assert w.rows(false, "").len() == 1
+    let hits = w.rows(false, "ADMINS")
+    assert hits.len() == 4 && hits[1].id == users && hits[2].id == admin && hits[3].id == r
+    assert w.rows(false, "nothing").is_empty()
+    assert w.first() == r
+}
+
+test "items move, but a folder never goes inside itself" {
+    let (w, api, users, admin, r) = tree()
+    assert !w.can_move(api, admin) && !w.can_move(users, users) && !w.can_move(r, 0) && !w.can_move(r, admin)
+    assert w.can_move(users, 0) && w.can_move(r, api) && !w.can_move(r, 999)
+    w.move_to(users, 0)
+    w.move_to(r, api)
+    assert w.chain(admin) == [admin, users]
+    let .Some(i) = w.find(r) else { assert false; return }
+    assert w.requests[i].folder == api && w.requests[i].seq == 2
+}
+
+test "items change places with a neighbour, also when a merge gave them equal numbers" {
+    let w = Workspace.starter()
+    for i in 0..3u64 { w.requests[i].seq = 7 }
+    let id = w.requests[2].id
+    assert w.shift(id, true) && w.requests[1].id == id
+    assert w.requests[0].seq == 1 && w.requests[1].seq == 2 && w.requests[2].seq == 3
+    assert w.shift(id, true) && !w.shift(id, true)
+    assert !w.shift(w.folders[0].id, false)
+}
+
+test "removing a folder removes everything in it" {
+    let (w, _, users, admin, r) = tree()
+    assert w.remove(users) == [users, admin, r]
+    assert w.folders.len() == 1 && w.requests.len() == 1
+}

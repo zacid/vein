@@ -1,0 +1,103 @@
+/// Draws the list of folders and requests. It only makes the rows in view, so a workspace with
+/// thousands of requests stays quick.
+namespace vein
+
+priv fn tag_text(m: str) -> str { if m == "DELETE" { "DEL" } else if m == "OPTIONS" { "OPT" } else if m.len() > 6 { m[..m.floor_char_boundary(5)].clone() } else { m.clone() } }
+
+priv const STEP: f32 = 12.0
+
+/// Deep folders stop moving right, so names keep some room.
+priv fn inset(depth: u64) -> f32 { std.num.min(depth, 6).to_f32() * STEP }
+
+priv fn request_row(mut v: ui.View<Msg>, r: Request, depth: u64, here: bool, p: Palette) {
+    let bg = if here { p.t.border } else { ui.Color.clear() }
+    let hover = if here { p.t.border } else { p.t.border.with_alpha(0.5) }
+    let edge = ui.Insets { left: 8.0 + inset(depth), top: 0.0, right: 8.0, bottom: 0.0 }
+    let style = v.style(ui.Style { pad: edge, radius: 6.0, bg: .Some(bg), hover_bg: .Some(hover) })
+    let tag = v.style(ui.Style { font: ui.Font.sized(10.0, ui.FACE_BOLD), color: .Some(method_color(r.method, p.light)) })
+    let name = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(p.t.text) })
+    v.row_at("req", r.id, ui.Box { h: .Fixed(SIDE_ROW), gap: 6.0, align: .Center, style }) { mut v =>
+        v.on_click(.Select(r.id))
+        v.text_box("method", tag_text(r.method), .Fixed(36.0), .Fixed(14.0), tag)
+        v.text_box("name", if r.name.is_empty() { "No name" } else { r.name.clone() }, .Fill, .Fixed(18.0), name)
+    }
+}
+
+priv fn folder_row(mut v: ui.View<Msg>, f: Folder, depth: u64, open: bool, p: Palette) {
+    let head = v.style(ui.Style {
+        font: ui.Font.sized(12.5, ui.FACE_SEMIBOLD), color: .Some(p.t.muted), radius: 6.0
+        pad: ui.Insets { left: 6.0 + inset(depth), top: 6.0, right: 4.0, bottom: 5.0 }
+        bg: .Some(ui.Color.clear()), hover_bg: .Some(p.t.border.with_alpha(0.5))
+    })
+    v.row_at("folder", f.id, ui.Box { h: .Fixed(SIDE_ROW), align: .Center }) { mut v =>
+        v.button_box("fold", "${if open { "▾" } else { "▸" }}  ${f.name}", .Fill, .Fixed(SIDE_ROW), head, .Fold(f.id))
+        v.describe(if open { ui.EXPANDED } else { 0 }, "")
+        ui.kit.icon_button(mut v, "add", "New request in ${f.name}", "plus", .Sm, .Ghost, p.kit, .NewRequest(f.id))
+        ui.kit.icon_button(mut v, "more", "Settings of ${f.name}", "ellipsis", .Sm, .Ghost, p.kit, .Open(.Folder(f.id)))
+    }
+}
+
+/// The scroll bar of a list that is `h` points high.
+priv fn side_bar(mut v: ui.View<Msg>, side: Scroller, rows: u64, view: u64, h: f32, p: Palette) {
+    let thumb = std.num.max(h * view.to_f32() / rows.to_f32(), 24.0)
+    let down = (h - thumb) * side.top.to_f32() / (rows - view).to_f32()
+    let ink = v.style(ui.Style { bg: .Some(p.t.subtle.with_alpha(0.55)), radius: 3.0 })
+    let edge = v.style(ui.Style { pad: ui.Insets { left: 4.0, top: 0.0, right: 0.0, bottom: 0.0 } })
+    v.col("bar", ui.Box { w: .Fixed(10.0), h: .Fill, style: edge }) { mut v =>
+        v.spacer("y", .Fill, .Fixed(down))
+        v.rect("thumb", ui.Box { h: .Fixed(thumb), style: ink })
+    }
+    v.on_input { move e =>
+        // The thumb's middle follows the pointer.
+        let at = (e.y - thumb / 2.0) / std.num.max(h - thumb, 1.0)
+        match e.kind {
+            .Down { button, .. } => if button is .Left { .Send(.Side(.Bar { at, start: true })) } else { .Pass }
+            .Move => if side.dragging { .Send(.Side(.Bar { at, start: false })) } else { .Pass }
+            .Up { .. } => .Send(.Side(.Release))
+            .Cancel => .Send(.Side(.Release))
+            _ => .Pass
+        }
+    }
+}
+
+pub fn sidebar(mut v: ui.View<Msg>, s: State, p: Palette) {
+    let side = v.style(ui.Style { bg: .Some(p.t.surface), pad: ui.Insets.all(12.0) })
+    let brand = v.style(ui.Style { font: ui.Font.sized(17.0, ui.FACE_BOLD), color: .Some(p.t.accent) })
+    let rows = s.side_rows()
+    let view = s.side_view()
+    v.col("side", ui.Box { w: .Fixed(SIDE), h: .Fill, gap: 10.0, style: side }) { mut v =>
+        v.row("brand", ui.Box { h: .Fixed(28.0), gap: 6.0, align: .Center }) { mut v =>
+            v.text("name", "Vein", brand)
+            v.space()
+            small(mut v, "theme", if s.ws.light { "Dark" } else { "Light" }, p, .Theme)
+            small(mut v, "add", "New request", p, .NewRequest(0))
+        }
+        v.row("search", ui.Box { h: .Fixed(CONTROL), gap: 4.0, align: .Center }) { mut v =>
+            field(mut v, "filter", "Find a request", s.filter, p, .Fill) { move t => .Filter(t) }
+            if !s.filter.is_empty() { ui.kit.icon_button(mut v, "clear", "Clear the search", "xmark", .Sm, .Ghost, p.kit, .Filter("")) }
+        }
+        v.row("list", ui.Box { h: .Fill }) { mut v =>
+            v.col("rows", ui.Box { h: .Fill }) { mut v =>
+                for n in s.side.top..std.num.min(s.side.top + view, rows.len()) {
+                    let row = rows[n]
+                    if row.folder {
+                        folder_row(mut v, s.ws.folders[row.at], row.depth, s.ws.folders[row.at].open || !s.filter.trim().is_empty(), p)
+                    } else { request_row(mut v, s.ws.requests[row.at], row.depth, row.id == s.current, p) }
+                }
+                if rows.is_empty() { note(mut v, "none", "Nothing found", p) }
+            }
+            if rows.len() > view { side_bar(mut v, s.side, rows.len(), view, view.to_f32() * SIDE_ROW, p) }
+        }
+        v.on_input { move e =>
+            match e.kind {
+                .Wheel { dy, .. } => .Send(.Side(.Wheel(dy / SIDE_ROW)))
+                _ => .Pass
+            }
+        }
+        v.row("end", ui.Box { h: .Fixed(28.0), gap: 6.0 }) { mut v =>
+            small(mut v, "collection", "New collection", p, .NewFolder(0))
+            v.space()
+            small(mut v, "import", "Import", p, .Open(.Import))
+        }
+    }
+}

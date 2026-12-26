@@ -1,0 +1,25 @@
+namespace vein
+
+test "the file list shows the files that Import can read, then folders" {
+    provide { std.sys.MemFs } {
+        for p in ["b.json", "A.yaml", "photo.png", ".hidden.json", "Zoo/x.json", "api/y.json"] { put("/home/me/$p", "{}")? }
+        let .GotDir { dir, entries } = look("/home/me") else { assert false; return }
+        let names: Vec<str> = []
+        for e in entries { names.push(e.name.clone()) }
+        assert dir == "/home/me" && names == ["..", "A.yaml", "b.json", "api", "Zoo"]
+        assert entries[0].path == "/home" && !entries[1].folder && entries[4].folder
+        assert look("/nowhere") is .ImportFailed(_)
+    }
+}
+
+test "a path opens as a file or as a folder" {
+    provide { std.sys.MemFs } {
+        put("/d/a.json", "text")?
+        std.sys.Fs.write("/d/b.json", [0xff, 0xfe])?
+        assert read_file("/d/a.json") is .GotImport(t) && t == "text"
+        assert read_file("/d") is .GotDir { .. }
+        assert read_file("/d/b.json") is .ImportFailed(_)
+        assert read_file("/d/c.json") is .ImportFailed(_)
+        assert read_file("") is .ImportFailed(_)
+    }
+}

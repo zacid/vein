@@ -1,0 +1,221 @@
+namespace vein
+
+/// One line per item, so a test can compare a whole import.
+priv fn outline(w: Workspace) -> str {
+    let out: str = ""
+    for row in w.rows(true, "") {
+        for _ in 0..row.depth { out.push("  ") }
+        if row.folder { out.push("[${w.folders[row.at].name}]\n"); continue }
+        let r = w.requests[row.at].clone()
+        out.push("${r.method} ${r.url} '${r.name}'\n")
+    }
+    out
+}
+
+priv fn named(w: Workspace, name: str) -> Request {
+    for r in w.requests { if r.name == name { return r.clone() } }
+    Request { id: 0, name: "missing" }
+}
+
+priv fn why_not(text: str) -> str { match try read_import(text) { .Ok(_) => "", .Err(e) => e.why.clone() } }
+
+const POSTMAN: str = r#"{
+  "info": { "name": "Shop", "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json" },
+  "variable": [{ "key": "host", "value": "https://shop.test" }, { "key": "pin", "value": "9", "type": "secret" }, { "key": "n", "value": 5, "disabled": true }],
+  "auth": { "type": "bearer", "bearer": [{ "key": "token", "value": "{{token}}", "type": "string" }] },
+  "event": [{ "listen": "test", "script": { "exec": [""] } }],
+  "item": [
+    { "name": "Users", "auth": { "type": "noauth" }, "item": [
+      { "name": "Find", "event": [{ "listen": "test", "script": { "exec": ["pm.test()"] } }],
+        "request": { "method": "GET", "header": [{ "key": "X-A", "value": "1", "disabled": true }],
+          "url": { "raw": "{{host}}/users/:id/posts?q=a%20b", "query": [{ "key": "q", "value": "a b" }, { "key": "off", "value": "2", "disabled": true }],
+                   "variable": [{ "key": "id", "value": "7" }] } } },
+      { "name": "Add", "request": { "method": "post", "url": { "protocol": "https", "host": ["shop", "test"], "port": "8443", "path": ["users"] },
+          "body": { "mode": "raw", "raw": "{\"a\": {{n}}}", "options": { "raw": { "language": "json" } } },
+          "auth": { "type": "apikey", "apikey": [{ "key": "key", "value": "X-Key" }, { "key": "value", "value": "k" }, { "key": "in", "value": "header" }] } } }
+    ] },
+    { "name": "Ask", "request": { "method": "POST", "url": "https://shop.test/graphql?x=1#top", "body": { "mode": "graphql", "graphql": { "query": "{ me }", "variables": "{\"a\":1}" } } } },
+    { "name": "Sign", "request": { "method": "PURGE", "url": "https://shop.test/:id", "auth": { "type": "hawk" }, "body": { "mode": "raw", "raw": "<a/>", "options": { "raw": { "language": "xml" } } } } },
+    { "request": "https://shop.test/plain/{{$randomCity}}" }
+  ]
+}"#
+
+test "a Postman collection comes in with folders, auth, variables and bodies" {
+    let im = read_import(POSTMAN)?
+    assert outline(im.ws) == "[Shop]\n  [Users]\n    GET {{host}}/users/7/posts 'Find'\n    POST https://shop.test:8443/users 'Add'\n  POST https://shop.test/graphql 'Ask'\n  GET https://shop.test/{{id}} 'Sign'\n  GET https://shop.test/plain/{{$$randomCity}} '{{$$randomCity}}'\n"
+    let shop = im.ws.folders[0].clone()
+    assert shop.auth == Auth { kind: .Bearer, token: "{{token}}" } && im.ws.folders[1].auth.kind is .None
+    assert shop.vars.len() == 3 && shop.vars[1].secret && !shop.vars[2].on && shop.vars[2].value == "5"
+    let find = named(im.ws, "Find")
+    assert find.params == [Pair { name: "q", value: "a b" }, Pair { name: "off", value: "2", on: false }] && !find.headers[0].on
+    let add = named(im.ws, "Add")
+    assert add.auth == Auth { kind: .ApiKey, key_name: "X-Key", token: "k" } && add.body_kind is .Json && add.body == "{\"a\": {{n}}}"
+    let ask = named(im.ws, "Ask")
+    assert ask.body.contains("\"query\": \"{ me }\"") && ask.body.contains("\"a\": 1") && ask.params[0].name == "x"
+    let sign = named(im.ws, "Sign")
+    assert sign.auth.kind is .None && sign.headers == [Pair { name: "Content-Type", value: "application/xml" }]
+    let said = std.text.join(im.report(), "|")
+    assert im.report().len() == 4 && said.contains("script") && said.contains("PURGE") && said.contains("hawk") && said.contains("$$randomCity")
+}
+
+test "Postman 2.0 and environments come in" {
+    let old = r#"{"info":{"name":"Old"},"variables":[],"item":[{"name":"A","request":{"url":"http://a.test","method":"POST","auth":{"type":"basic","basic":{"username":"u","password":"p"}},"body":{"mode":"urlencoded","urlencoded":[{"key":"k","value":"v","enabled":false}]}}}]}"#
+    let a = named(read_import(old)?.ws, "A")
+    assert a.auth == Auth { kind: .Basic, user: "u", password: "p" } && a.form == [Pair { name: "k", value: "v", on: false }]
+    let env = read_import(r#"{"name":"Live","values":[{"key":"token","value":"s","type":"secret","enabled":true},{"key":"x","value":"1","enabled":false}],"_postman_variable_scope":"environment"}"#)?
+    assert env.ws.environments == [Environment { name: "Live", vars: [Pair { name: "token", value: "s", secret: true }, Pair { name: "x", value: "1", on: false }] }]
+}
+
+const INSOMNIA_4: str = r#"{"_type":"export","__export_format":4,"resources":[
+  {"_id":"req_1","parentId":"fld_2","_type":"request","name":"Get","method":"GET","url":"{{ _.base }}/a/:id","metaSortKey":-5,"parameters":[{"name":"t","value":"{% now 'unix' '' %}"}],
+   "headers":[{"name":"Content-Type","value":"application/json"},{"name":"X","value":"{{ _['odd key'] }}","disabled":true}],"pathParameters":[{"name":"id","value":"3"}],
+   "body":{"mimeType":"application/json","text":"{\"id\":\"{% uuid 'v4' %}\",\"r\":\"{% response 'body' %}\"}"},"authentication":{"type":"apikey","key":"k","value":"{{ _.key }}","addTo":"queryParams"}},
+  {"_id":"fld_2","parentId":"fld_1","_type":"request_group","name":"Inner","environment":{"deep":{"er":1,"list":[1,2]}},"metaSortKey":-2},
+  {"_id":"fld_1","parentId":"wrk_1","_type":"request_group","name":"Outer","environment":{},"metaSortKey":-9},
+  {"_id":"req_2","parentId":"wrk_1","_type":"request","name":"Second","method":"POST","url":"b.test","metaSortKey":2,"body":{"mimeType":"multipart/form-data","params":[{"name":"f","value":"1"}]},"authentication":{}},
+  {"_id":"req_3","parentId":"wrk_1","_type":"request","name":"First","method":"GET","url":"a.test","metaSortKey":1,"body":{},"authentication":{"type":"basic","username":"u","password":"p","disabled":true}},
+  {"_id":"wrk_1","parentId":null,"_type":"workspace","name":"Work"},
+  {"_id":"env_1","parentId":"wrk_1","_type":"environment","name":"Base Environment","data":{"base":"https://x.test","key":"K"}},
+  {"_id":"env_2","parentId":"env_1","_type":"environment","name":"Prod","data":{"base":"https://p.test"}},
+  {"_id":"ws_1","parentId":"wrk_1","_type":"websocket_request","name":"WS"}]}"#
+
+test "an Insomnia 4 export comes in, whatever the order in the file" {
+    let im = read_import(INSOMNIA_4)?
+    assert outline(im.ws) == "[Work]\n  [Outer]\n    [Inner]\n      GET {{base}}/a/3 'Get'\n  GET a.test 'First'\n  POST b.test 'Second'\n"
+    assert im.ws.folders[0].vars.len() == 2 && im.ws.folders[2].vars == [Pair { name: "deep.er", value: "1" }, Pair { name: "deep.list", value: "[1,2]" }]
+    assert im.ws.environments == [Environment { name: "Prod", vars: [Pair { name: "base", value: "https://p.test" }] }]
+    let get = named(im.ws, "Get")
+    assert get.params[0].value == "{{$$timestamp}}" && get.headers == [Pair { name: "X", value: "{{odd key}}", on: false }]
+    assert get.body.contains("{{$$uuid}}") && get.auth == Auth { kind: .ApiKey, key_name: "k", token: "{{key}}", in_query: true }
+    assert named(im.ws, "First").auth.kind is .None && named(im.ws, "Second").auth.kind is .Inherit
+    assert im.report().len() == 3
+}
+
+const INSOMNIA_5: str = r#"type: collection.insomnia.rest/5.0
+name: Yam
+collection:
+  - name: Later
+    meta: { sortKey: 5 }
+    url: "{{ _.host }}/later"
+    method: DELETE
+  - name: Box
+    meta: { sortKey: -1 }
+    children:
+      - url: https://a.test/x
+        name: Inside
+        method: PUT
+        body: { mimeType: text/plain, text: "1\n2" }
+        scripts: { preRequest: "go()" }
+    environment: { room: 007, on: true, id: 12345678901234567890 }
+    authentication: { type: bearer, token: abc }
+environments:
+  name: Base
+  data: { host: https://h.test }
+  subEnvironments:
+    - name: Stage
+      data: { host: "https://s.test" }
+"#
+
+test "an Insomnia 5 file comes in" {
+    let im = read_import("\u{feff}$INSOMNIA_5")?
+    assert outline(im.ws) == "[Yam]\n  [Box]\n    PUT https://a.test/x 'Inside'\n  DELETE {{host}}/later 'Later'\n"
+    let box = im.ws.folders[1].clone()
+    assert box.auth == Auth { kind: .Bearer, token: "abc" } && box.vars[0].value == "007" && box.vars[1].value == "true" && box.vars[2].value == "12345678901234567890"
+    assert im.ws.folders[0].vars[0].value == "https://h.test" && im.ws.environments[0].name == "Stage"
+    let r = named(im.ws, "Inside")
+    assert r.body == "1\n2" && r.body_kind is .Text && r.headers[0].value == "text/plain" && im.report().len() == 1
+}
+
+const API: str = r##"openapi: 3.0.3
+info: { title: Pets }
+servers: [{ url: "https://{zone}.pets.test/v1/", variables: { zone: { default: eu } } }]
+security: [{ key: [] }]
+paths:
+  /pets/{id}:
+    parameters:
+      - $ref: "#/components/parameters/id"
+      - { name: page, in: query, schema: { type: integer, minimum: 1 } }
+    get:
+      tags: [animals]
+      summary: Get a pet
+      parameters: [{ name: page, in: query, required: true, example: 4 }, { name: tags, in: query, schema: { type: array, items: { enum: [a] } } }]
+    put:
+      operationId: putPet
+      security: [{ login: [] }]
+      requestBody: { $ref: "#/components/requestBodies/pet" }
+  /pets/upload~now:
+    post:
+      security: []
+      requestBody: { content: { multipart/form-data: { schema: { properties: { note: { default: hi } } } } } }
+components:
+  securitySchemes:
+    key: { type: apiKey, name: X-Key, in: header }
+    login: { type: http, scheme: Bearer }
+  parameters:
+    id: { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+  requestBodies:
+    pet: { content: { text/xml: {}, application/json: { schema: { $ref: "#/components/schemas/Pet" } } } }
+  schemas:
+    Base: { properties: { id: { type: integer, readOnly: true }, kind: { enum: [cat, dog] } } }
+    Pet:
+      allOf: [{ $ref: "#/components/schemas/Base" }, { $ref: "#/components/schemas/Pet" }]
+      properties: { name: { type: [string, "null"] }, born: { type: string, format: date }, friends: { type: array, items: { $ref: "#/components/schemas/Pet" } } }
+"##
+
+test "an OpenAPI file becomes ready requests" {
+    let im = read_import(API)?
+    assert outline(im.ws) == "[Pets]\n  [animals]\n    GET {{base_url}}/pets/{{id}} 'Get a pet'\n  PUT {{base_url}}/pets/{{id}} 'putPet'\n  POST {{base_url}}/pets/upload~now 'POST /pets/upload~now'\n"
+    let home = im.ws.folders[0].clone()
+    assert home.vars[0].value == "https://eu.pets.test/v1" && home.vars[1].name == "id" && home.vars[1].value.len() == 36
+    assert home.auth == Auth { kind: .ApiKey, key_name: "X-Key", token: "{{api_key}}" }
+    let get = named(im.ws, "Get a pet")
+    assert get.params == [Pair { name: "page", value: "4" }, Pair { name: "tags", value: "a", on: false }] && get.auth.kind is .Inherit
+    let put = named(im.ws, "putPet")
+    assert put.auth == Auth { kind: .Bearer, token: "{{token}}" }
+    let body = std.json.Doc.parse(put.body)?
+    assert put.body.contains("\"kind\": \"cat\"") && put.body.contains("\"born\": \"2025-01-31\"") && !put.body.contains("\"id\"") && body.root().is_object()
+    let up = named(im.ws, "POST /pets/upload~now")
+    assert up.auth.kind is .None && up.form == [Pair { name: "note", value: "hi" }]
+    // The request that comes out can be sent.
+    let sc = Scope { vars: im.ws.vars(get.folder) }
+    assert compose(get, mut sc)?.url.starts_with("https://eu.pets.test/v1/pets/3fa85f64")
+}
+
+test "a Swagger 2 file comes in" {
+    let im = read_import(r##"{"swagger":"2.0","info":{"title":"Old"},"host":"old.test","basePath":"/api","schemes":["http"],"securityDefinitions":{"b":{"type":"basic"}},
+        "paths":{"/a":{"post":{"summary":"Add","security":[{"b":[]}],"parameters":[{"in":"body","name":"x","schema":{"$ref":"#/definitions/A"}},{"in":"header","name":"H","type":"string","default":"h","required":true}]}}},
+        "definitions":{"A":{"type":"object","properties":{"n":{"type":"number","example":1.50}}}}}"##)?
+    let r = named(im.ws, "Add")
+    assert im.ws.folders[0].vars[0].value == "http://old.test/api" && r.auth.kind is .Basic && r.body == "{\n  \"n\": 1.50\n}"
+    assert r.headers == [Pair { name: "H", value: "h" }]
+}
+
+test "curl comes in, and unknown text is explained" {
+    assert outline(read_import("  curl -X POST https://a.test/b  ")?.ws) == "[Imported]\n  POST https://a.test/b 'b'\n"
+    assert why_not(" ").contains("nothing") && why_not("hello there").contains("curl") && why_not("{\"a\":1}").contains("does not know")
+    assert why_not("{\"a\":").contains("not valid") && why_not("a: [1").contains("Line") && why_not("{\"requests\":[],\"order\":[]}").contains("version 1")
+    assert why_not("{\"openapi\":\"3.0.0\"}").contains("no paths")
+    assert why_not("type: mock.insomnia.rest/5.0\nname: x").contains("no requests")
+}
+
+test "YAML that would grow without end is refused" {
+    let text: str = "a0: &a0 [x, x, x, x, x, x, x, x, x, x]\n"
+    for i in 1..12u64 { text.push("a$i: &a$i [*a${i - 1}, *a${i - 1}, *a${i - 1}, *a${i - 1}, *a${i - 1}, *a${i - 1}, *a${i - 1}, *a${i - 1}, *a${i - 1}, *a${i - 1}]\n") }
+    assert !why_not(text).is_empty()
+}
+
+test "an import joins the workspace without touching what is there" {
+    let w = Workspace.starter()
+    let before = w.requests.clone()
+    let im = read_import(INSOMNIA_5)?
+    let first = w.merge(im)
+    let again = w.merge(im)
+    assert w.requests.len() == 7 && w.folders.len() == 5 && first != again
+    for i in 0..3u64 { assert w.requests[i] == before[i] }
+    assert w.find(first) is .Some(i) && w.requests[i].name == "Inside" && w.folders[2].parent == w.folders[1].id && !w.folders[2].open
+    assert w.environments[1].name == "Stage" && w.environments[2].name == "Stage 2" && w.active_env == 1
+    w.name_files([])
+    let secrets: Map<str, str> = Map.new()
+    let paths: Set<str> = Set.new()
+    for f in w.to_files(mut secrets) { assert paths.insert(f.path.clone()) }
+}

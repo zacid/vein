@@ -1,0 +1,136 @@
+/// The responses of earlier sends. A short index is always in memory. Each body has its own file,
+/// and is only read when the user opens it. All of it stays on this computer.
+namespace vein
+
+/// One earlier send, without its body.
+@derive(std.Json, Eq, Show)
+pub struct Past {
+    pub id: u64
+    /// The request it belongs to, while Vein runs.
+    pub request: u64 = 0
+    /// The same request in the files, for the next start.
+    pub path: str = ""
+    /// In seconds since 1970.
+    pub at: i64 = 0
+    pub method: str = ""
+    pub url: str = ""
+    pub status: u64 = 0
+    pub ms: u64 = 0
+    pub size: u64 = 0
+    pub json: bool = false
+    @std.Json(omit_empty) pub error: str = ""
+    @std.Json(omit_empty) pub note: str = ""
+    @std.Json(omit_empty) pub headers: Vec<Pair> = []
+}
+
+@derive(std.Json, Eq, Show)
+pub struct History {
+    pub next: u64 = 1
+    /// Oldest first.
+    pub items: Vec<Past> = []
+}
+
+pub const PER_REQUEST: u64 = 20
+priv const IN_ALL: u64 = 500
+
+/// Adds `p`. Returns its new id, and the ids that had to go.
+pub fn History.add(mut h: History, move p: Past) -> (u64, Vec<u64>) {
+    let id = h.next
+    h.next += 1
+    p.id = id
+    let request = p.request
+    h.items.push(move p)
+    let gone: Vec<u64> = []
+    let mine: u64 = 0
+    for q in h.items { if q.request == request { mine += 1 } }
+    if mine > PER_REQUEST {
+        for i in 0..h.items.len() { if h.items[i].request == request { gone.push(h.items[i].id); let _ = try h.items.remove(i); break } }
+    }
+    if h.items.len() > IN_ALL { gone.push(h.items[0].id); let _ = try h.items.remove(0) }
+    (id, gone)
+}
+
+/// The places in `items` that belong to `request`, newest first.
+pub fn History.of(h: History, request: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let i = h.items.len()
+    while i > 0 {
+        i -= 1
+        if h.items[i].request == request { out.push(i) }
+    }
+    out
+}
+
+/// Drops everything of these requests. Returns the ids that are gone.
+pub fn History.forget(mut h: History, requests: Vec<u64>) -> Vec<u64> {
+    let gone: Vec<u64> = []
+    for p in h.items { if requests.contains(p.request) { gone.push(p.id) } }
+    h.items = h.items.filter { p => !requests.contains(p.request) }
+    gone
+}
+
+/// Finds the requests again after the files were read. One that is missing, such as on another Git
+/// branch, keeps its history for later.
+pub fn History.link(mut h: History, w: Workspace) {
+    let ids: Map<str, u64> = Map.new()
+    for r in w.requests { ids.insert(w.path_of(r.id), r.id) }
+    for i in 0..h.items.len() { h.items[i].request = ids.lookup(h.items[i].path) ?? 0 }
+}
+
+/// Notes where the requests are now. Call `name_files` first.
+pub fn History.track(mut h: History, w: Workspace) {
+    let paths: Map<u64, str> = Map.new()
+    for r in w.requests { paths.insert(r.id, w.path_of(r.id)) }
+    for i in 0..h.items.len() {
+        if h.items[i].request != 0 && paths.lookup(h.items[i].request) is .Some(p) { h.items[i].path = p }
+    }
+}
+
+/// "just now", "5 min ago", "3 h ago" or "2 days ago".
+pub fn ago(seconds: i64) -> str {
+    if seconds < 60 { return "just now" }
+    if seconds < 3600 { return "${seconds / 60} min ago" }
+    if seconds < 86_400 { return "${seconds / 3600} h ago" }
+    if seconds < 172_800 { return "1 day ago" }
+    "${seconds / 86_400} days ago"
+}
+
+priv fn history_file(dir: str, name: str) -> str { std.path.join(dir, "history/$name") }
+
+/// Reads the index, and removes bodies that it does not know. A damaged index starts a new one:
+/// history is only a help.
+pub fn load_history(dir: str) -> History needs { std.sys.Fs } {
+    let got: Option<History> = try std.json.decode<History>(std.sys.Fs.read_text(history_file(dir, "index.json")) ?? "")
+    let h = if got is .Some(x) { x.clone() } else { History {} }
+    let names: Set<str> = Set.new()
+    for p in h.items {
+        let _ = names.insert("${p.id}.txt")
+        if p.id >= h.next { h.next = p.id + 1 }
+    }
+    let .Ok(entries) = (try std.sys.Fs.list(std.path.join(dir, "history"))) else { return h }
+    for e in entries {
+        if !e.name.ends_with(".txt") || names.contains(e.name) { continue }
+        // Only Vein's own files have a number for a name.
+        let id: Option<u64> = try std.num.parse_u64(e.name[..e.name.len() - 4])
+        if id is .Some(_) { let _ = try std.sys.Fs.remove(history_file(dir, e.name)) }
+    }
+    h
+}
+
+/// Writes the index when it differs from `last`.
+pub fn save_history(dir: str, h: History, mut last: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let text = std.json.encode(h)
+    if text == last || (last.is_empty() && h.items.is_empty()) { return }
+    put(history_file(dir, "index.json"), text)?
+    last = move text
+}
+
+pub fn write_past(dir: str, id: u64, text: str) needs { std.sys.Fs } fails { std.sys.IoError } { put(history_file(dir, "$id.txt"), text)? }
+
+pub fn read_past(dir: str, id: u64) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.text.from_utf8_lossy(std.sys.Fs.read(history_file(dir, "$id.txt"))?)
+}
+
+pub fn drop_past(dir: str, ids: Vec<u64>) needs { std.sys.Fs } {
+    for id in ids { let _ = try std.sys.Fs.remove(history_file(dir, "$id.txt")) }
+}

@@ -1,0 +1,384 @@
+namespace vein
+
+priv const NOW: i64 = 1_800_000_000_000_000_000
+
+priv fn go(mut s: State, move m: Msg) { update(mut s, move m, 0) }
+
+/// Ids in the starter workspace: collection 1, requests 2, 3 and 4.
+priv fn fresh() -> State {
+    let s = State.new(Workspace.starter())
+    s.wall_ns = NOW
+    s
+}
+
+/// Sends the open request and answers it.
+priv fn answer(mut s: State, move r: Reply) {
+    go(mut s, .Send)
+    s.finish(Done { job: s.next_job - 1, request: s.current, reply: move r })
+}
+
+priv fn now_open(s: State) -> Request { s.request() ?? Request { id: 0 } }
+
+test "send queues one job, and its reply is shown" {
+    let s = fresh()
+    go(mut s, .Send)
+    go(mut s, .Send)
+    assert s.flights.len() == 1 && s.fx.len() == 1
+    assert s.fx[0] is .Send(j) && j.req.url == "https://jsonplaceholder.typicode.com/todos/1"
+    s.finish(Done { job: 1, request: s.current, reply: Reply { status: 200, text: "hello" } })
+    assert s.flights.is_empty() && s.reply.text == "hello"
+}
+
+test "a cancelled request ignores its late reply" {
+    let s = fresh()
+    go(mut s, .Send)
+    go(mut s, .Cancel)
+    s.finish(Done { job: 1, request: s.current, reply: Reply { status: 200, text: "late" } })
+    assert s.reply.text == "" && s.replies.len() == 0 && s.history.items.is_empty()
+}
+
+test "each request keeps its own reply and body" {
+    let s = fresh()
+    let first = s.current
+    go(mut s, .Send)
+    go(mut s, .Select(4))
+    s.finish(Done { job: 1, request: first, reply: Reply { status: 200, text: "one" } })
+    assert s.reply.text == "" && s.body.text.contains("Hello from Vein")
+    go(mut s, .Edit { pane: .Body, ev: .Text { text: "x" } })
+    go(mut s, .Select(first))
+    assert s.reply.text == "one"
+    go(mut s, .Select(4))
+    assert s.body.text.starts_with("x{") && s.dirty
+}
+
+test "a mistake is explained, not sent" {
+    let s = fresh()
+    go(mut s, .PickEnvironment(0))
+    go(mut s, .Send)
+    assert s.flights.is_empty() && s.reply.text.contains("base_url") && s.history.items.is_empty()
+}
+
+test "typing in the empty last row adds a row" {
+    let s = fresh()
+    go(mut s, .Row { table: .Headers, at: 0, cell: .Name("X-A") })
+    go(mut s, .Row { table: .Headers, at: 0, cell: .Value("1") })
+    go(mut s, .Row { table: .Headers, at: 0, cell: .Toggle })
+    assert now_open(s).headers == [Pair { name: "X-A", value: "1", on: false }]
+    go(mut s, .Row { table: .Headers, at: 0, cell: .Remove })
+    assert now_open(s).headers.is_empty()
+}
+
+test "pasting curl into the url fills in the request" {
+    let s = fresh()
+    go(mut s, .NewRequest(0))
+    go(mut s, .Url("curl -X PUT https://a.test/things \\  -H 'X-A: 1' \\  -d '{\"a\":1}'"))
+    let r = now_open(s)
+    assert r.method == "PUT" && r.url == "https://a.test/things" && r.name == "things" && r.headers.len() == 1
+    assert s.body.text == r.body && r.body.contains("\"a\": 1")
+}
+
+test "delete needs two presses, opens a neighbour, and never leaves a bad selection" {
+    let s = fresh()
+    go(mut s, .Select(3))
+    go(mut s, .Delete)
+    go(mut s, .Tab(1))
+    go(mut s, .Delete)
+    assert s.ws.requests.len() == 3
+    go(mut s, .Delete)
+    assert s.ws.requests.len() == 2 && s.current == 4
+    go(mut s, .Delete)
+    go(mut s, .Delete)
+    assert s.current == 2
+    for _ in 0..5u64 { go(mut s, .Delete) }
+    assert s.ws.requests.is_empty() && s.request() is .None
+    go(mut s, .Send)
+    go(mut s, .NewRequest(0))
+    assert s.request() is .Some(_)
+}
+
+test "a method that is not in the menu stays when it is picked again" {
+    let s = fresh()
+    s.ws.requests[0].method = "PURGE"
+    go(mut s, .PickMethod(METHODS.len()))
+    assert now_open(s).method == "PURGE"
+    go(mut s, .PickMethod(1))
+    assert now_open(s).method == "POST"
+}
+
+test "folders: make, fill, move, and delete with a second press" {
+    let s = fresh()
+    go(mut s, .NewFolder(1))
+    let .Folder(inner) = s.dialog else { assert false; return }
+    go(mut s, .RenameFolder("Admin"))
+    go(mut s, .NewRequest(inner))
+    let made = s.current
+    assert now_open(s).folder == inner && s.dialog is .None && s.fx.len() == 1
+    go(mut s, .Open(.Move(2)))
+    assert s.targets(2) == [(inner, "Getting started / Admin")]
+    go(mut s, .MoveTo(inner))
+    assert s.dialog is .None && s.ws.find(2) is .Some(i) && s.ws.requests[i].folder == inner
+    // The collection cannot go inside its own folder.
+    assert s.targets(1).is_empty()
+    assert s.targets(inner) == [(0, "Top level")]
+    go(mut s, .Open(.Folder(inner)))
+    go(mut s, .DeleteFolder)
+    assert s.ws.find_folder(inner) is .Some(_) && s.confirm
+    go(mut s, .DeleteFolder)
+    assert s.ws.find_folder(inner) is .None && s.ws.find(made) is .None && s.ws.find(2) is .None
+    assert s.dialog is .None && s.current == 3
+}
+
+test "deleting a folder without the open request keeps that request open" {
+    let s = fresh()
+    go(mut s, .NewFolder(0))
+    let .Folder(f) = s.dialog else { assert false; return }
+    assert s.current == 2
+    // It is empty, so one press is enough.
+    go(mut s, .DeleteFolder)
+    assert s.ws.find_folder(f) is .None && s.current == 2
+}
+
+test "Alt+arrows reorder the open request, or the folder in the dialog" {
+    let s = fresh()
+    go(mut s, .Shift(false))
+    assert s.side_rows()[2].id == 2 && s.dirty
+    go(mut s, .Shift(true))
+    assert s.side_rows()[1].id == 2
+    go(mut s, .NewFolder(0))
+    let .Folder(f) = s.dialog else { assert false; return }
+    go(mut s, .Shift(true))
+    assert s.side_rows()[0].id == f
+}
+
+test "a request takes the auth of its folder, and can replace it" {
+    let s = fresh()
+    go(mut s, .Auth { folder: 1, edit: .Kind(2) })
+    go(mut s, .Auth { folder: 1, edit: .Token("abc") })
+    go(mut s, .Send)
+    assert s.fx[0] is .Send(j) && j.req.headers.get("Authorization") == .Some("Bearer abc")
+    go(mut s, .Cancel)
+    go(mut s, .Auth { folder: 0, edit: .Kind(1) })
+    go(mut s, .Send)
+    assert s.fx[1] is .Send(j) && !j.req.headers.contains("Authorization")
+}
+
+test "importing adds, reports and opens the first request" {
+    let s = fresh()
+    let text = "{\"info\":{\"name\":\"Shop\",\"schema\":\"https://schema.getpostman.com/json/collection/v2.1.0/collection.json\"},\"item\":[{\"name\":\"List\",\"request\":{\"method\":\"GET\",\"url\":\"https://a.test/items\"}}]}"
+    go(mut s, .Filter("todo"))
+    go(mut s, .GotImport(text))
+    assert s.ws.requests.len() == 4 && now_open(s).name == "List" && s.filter.is_empty()
+    assert s.import_report[0].contains("1 request")
+    go(mut s, .GotImport("hello"))
+    assert s.ws.requests.len() == 4 && !s.import_report[0].is_empty() && !s.import_report[0].contains("Added")
+    let home = s.home()
+    go(mut s, .GotImport("curl https://a.test/one -H 'X-A: 1'"))
+    assert now_open(s).url == "https://a.test/one" && now_open(s).folder == home && s.ws.folders.len() == 2
+}
+
+test "find marks matches, and a path filters the JSON" {
+    let s = fresh()
+    answer(mut s, Reply { status: 200, json: true, text: "{\n  \"items\": [\n    {\"id\": 7},\n    {\"id\": 8}\n  ]\n}" })
+    let all = s.reply.text.clone()
+    go(mut s, .Search("ID"))
+    assert s.reply.hits.len() == 2 && s.reply.selected() == "id" && s.reply.hit == 0
+    go(mut s, .SearchNext(false))
+    assert s.reply.hit == 1
+    go(mut s, .SearchNext(false))
+    assert s.reply.hit == 0
+    go(mut s, .Search("$$.items[1].id"))
+    assert s.reply.text.trim() == "8" && s.search_note.is_empty()
+    go(mut s, .CopyReply)
+    assert s.fx[s.fx.len() - 1] is .Copy(t) && t.trim() == "8"
+    go(mut s, .Search("$$.items["))
+    assert !s.search_note.is_empty() && s.reply.text == all
+    go(mut s, .Search(""))
+    assert s.search_note.is_empty() && s.reply.text == all && s.reply.hits.is_empty()
+}
+
+test "a text search goes on to the next reply, and a path stays with its request" {
+    let s = fresh()
+    go(mut s, .Search("one"))
+    answer(mut s, Reply { status: 200, text: "one and one" })
+    assert s.reply.hits.len() == 2
+    go(mut s, .Search("$$.a"))
+    go(mut s, .Select(3))
+    assert s.search.is_empty()
+}
+
+test "history keeps each reply, and an old one opens until the next send" {
+    let s = fresh()
+    answer(mut s, Reply { status: 200, text: "old", method: "GET", url: "https://a.test/1" })
+    answer(mut s, Reply { status: 500, text: "new", method: "GET", url: "https://a.test/2" })
+    let sent = s.history.of(2)
+    assert sent.len() == 2 && s.history.items[sent[0]].status == 500 && s.history.items[sent[1]].at == NOW / 1_000_000_000
+    let id = s.history.items[sent[1]].id
+    go(mut s, .OpenPast(id))
+    assert s.fx[s.fx.len() - 1] is .ReadPast { id: x, .. } && x == id
+    go(mut s, .GotPast { id, text: "old" })
+    assert s.past == id && s.reply.text == "old" && s.shown_reply() is .Some(r) && r.status == 200
+    go(mut s, .OpenPast(0))
+    assert s.reply.text == "new" && s.past == 0
+    go(mut s, .GotPast { id, text: "old" })
+    go(mut s, .Send)
+    assert s.past == 0 && s.reply.text == "new"
+    // A body that arrives after the user went elsewhere is not shown there.
+    go(mut s, .Select(3))
+    go(mut s, .GotPast { id, text: "old" })
+    assert s.past == 0 && s.reply.text == ""
+    go(mut s, .Select(2))
+    go(mut s, .ClearHistory)
+    assert s.history.of(2).is_empty() && s.fx[s.fx.len() - 1] is .DropPast(gone) && gone.len() == 2
+}
+
+test "a deleted request takes its history with it" {
+    let s = fresh()
+    answer(mut s, Reply { status: 200, text: "a" })
+    go(mut s, .Delete)
+    go(mut s, .Delete)
+    assert s.history.items.is_empty() && s.fx[s.fx.len() - 1] is .DropPast(gone) && gone.len() == 1
+}
+
+test "a value from one response goes into the next request" {
+    let s = fresh()
+    go(mut s, .Row { table: .Saves, at: 0, cell: .Name("token") })
+    go(mut s, .Row { table: .Saves, at: 0, cell: .Value("$$.data.token") })
+    answer(mut s, Reply { status: 200, json: true, text: "{\"data\":{\"token\":\"t-1\"}}" })
+    assert s.saved == [Saved { env: "Demo", name: "token", value: "t-1" }] && s.note.contains("token")
+    go(mut s, .Select(3))
+    go(mut s, .Url("https://a.test/{{token}}"))
+    go(mut s, .Row { table: .Params, at: 0, cell: .Remove })
+    go(mut s, .Send)
+    assert s.fx[s.fx.len() - 1] is .Send(j) && j.req.url == "https://a.test/t-1"
+}
+
+test "a failed response never changes a saved value, and a missing one says so" {
+    let s = fresh()
+    go(mut s, .Row { table: .Saves, at: 0, cell: .Name("token") })
+    go(mut s, .Row { table: .Saves, at: 0, cell: .Value("$$.token") })
+    answer(mut s, Reply { status: 200, json: true, text: "{\"token\":\"good\"}" })
+    answer(mut s, Reply { status: 401, json: true, text: "{\"token\":\"bad\"}" })
+    assert s.saved[0].value == "good"
+    answer(mut s, Reply { status: 200, json: true, text: "{}" })
+    assert s.saved[0].value == "good" && s.note.contains("not saved")
+}
+
+test "a value is saved for the environment that sent it" {
+    let s = fresh()
+    go(mut s, .Row { table: .Saves, at: 0, cell: .Name("token") })
+    go(mut s, .Row { table: .Saves, at: 0, cell: .Value("$$.token") })
+    go(mut s, .Send)
+    go(mut s, .NewEnvironment)
+    s.finish(Done { job: 1, request: 2, reply: Reply { status: 200, json: true, text: "{\"token\":\"t\"}" } })
+    assert s.saved[0].env == "Demo" && s.ws.saved_now(s.saved).is_empty()
+}
+
+test "renaming and deleting an environment takes its saved values along" {
+    let s = fresh()
+    s.saved = [Saved { env: "Demo", name: "a", value: "1" }, Saved { env: "Other", name: "b", value: "2" }]
+    go(mut s, .Open(.Variables))
+    go(mut s, .RenameEnvironment("Test"))
+    assert s.saved[0].env == "Test" && s.saved[1].env == "Other"
+    go(mut s, .DeleteEnvironment)
+    assert s.confirm && s.ws.environments.len() == 1
+    go(mut s, .DeleteEnvironment)
+    assert s.saved == [Saved { env: "Other", name: "b", value: "2" }] && s.ws.active_env == 0 && s.dialog is .None
+}
+
+test "a cookie from one response goes with the next request" {
+    let s = fresh()
+    answer(mut s, Reply { status: 200, cookies: [Given {
+        url: "https://jsonplaceholder.typicode.com/login", headers: ["sid=9; Path=/"]
+    }] })
+    assert s.cookies.len() == 1 && s.dirty
+    go(mut s, .Send)
+    assert s.fx[s.fx.len() - 1] is .Send(j) && j.cookies.len() == 1
+    go(mut s, .Open(.Cookies))
+    go(mut s, .DropCookie(0))
+    assert s.cookies.is_empty()
+}
+
+test "a reload keeps the open request, its reply and the caret" {
+    let s = fresh()
+    go(mut s, .Select(4))
+    answer(mut s, Reply { status: 200, text: "kept" })
+    s.body.caret = 3
+    let ws = s.ws.clone()
+    ws.requests[2].name = "Changed outside"
+    s.reload(Loaded { ws: ws.clone(), why: "Reloaded" })
+    assert s.current == 4 && now_open(s).name == "Changed outside" && s.reply.text == "kept" && s.body.caret == 3
+    let _ = ws.remove(4)
+    s.reload(Loaded { ws, why: "" })
+    assert s.current == 2 && s.body.text.is_empty()
+}
+
+test "a rename gives a new file name only when the name really changes" {
+    let s = fresh()
+    s.ws.name_files([])
+    let file = now_open(s).file
+    assert !file.is_empty()
+    go(mut s, .RenameRequest("GET A TODO"))
+    assert now_open(s).file == file
+    go(mut s, .RenameRequest("Something else"))
+    assert now_open(s).file.is_empty()
+}
+
+test "the sidebar scrolls by wheel and bar, and never past its end" {
+    let s = fresh()
+    for _ in 0..100u64 { go(mut s, .NewRequest(1)) }
+    let last = s.side_rows().len() - s.side_view()
+    // A new request at the end is in view.
+    assert s.side.top == last
+    go(mut s, .Side(.Wheel(-1000.0)))
+    assert s.side.top == 0
+    go(mut s, .Side(.Wheel(0.5)))
+    go(mut s, .Side(.Wheel(0.5)))
+    assert s.side.top == 1
+    go(mut s, .Side(.Bar { at: 1.0, start: false }))
+    assert s.side.top == 1
+    go(mut s, .Side(.Bar { at: 1.0, start: true }))
+    assert s.side.top == last
+    go(mut s, .Side(.Release))
+    go(mut s, .Fold(1))
+    assert s.side.top == 0
+}
+
+test "after a restart, a request shows its last reply again" {
+    let s = fresh()
+    answer(mut s, Reply { status: 200, text: "a" })
+    answer(mut s, Reply { status: 201, text: "b" })
+    let h = s.history.clone()
+    let t = fresh()
+    t.history = h.clone()
+    t.open(2)
+    let newest = h.items[1].id
+    assert t.fx[0] is .ReadPast { id, quiet } && id == newest && quiet
+    go(mut t, .GotPast { id: newest, text: "b" })
+    assert t.past == 0 && t.reply.text == "b" && t.shown_reply() is .Some(r) && r.status == 201
+    go(mut t, .GotPast { id: h.items[0].id, text: "a" })
+    assert t.past == h.items[0].id && t.reply.text == "a"
+    go(mut t, .OpenPast(0))
+    assert t.reply.text == "b"
+}
+
+test "the preview shows the real address, hides secrets, and names a missing variable" {
+    let s = fresh()
+    go(mut s, .Row { table: .Vars, at: 1, cell: .Name("key") })
+    go(mut s, .Row { table: .Vars, at: 1, cell: .Value("s3cret") })
+    go(mut s, .Row { table: .Vars, at: 1, cell: .Secret })
+    go(mut s, .Url("{{base_url}}/a"))
+    go(mut s, .Row { table: .Params, at: 0, cell: .Name("k") })
+    go(mut s, .Row { table: .Params, at: 0, cell: .Value("{{key}} 1") })
+    assert s.preview() is .Ok(a) && a == "https://jsonplaceholder.typicode.com/a?k=hidden%201"
+    go(mut s, .Url("{{nope}}/a"))
+    assert s.preview() is .Err(e) && e.contains("nope")
+    go(mut s, .Url(""))
+    assert s.preview() is .Ok(b) && b.is_empty()
+}
+
+test "a method that Vein cannot send is refused, not changed" {
+    let s = fresh()
+    s.ws.requests[0].method = "PROPFIND"
+    go(mut s, .Send)
+    assert s.flights.is_empty() && s.reply.text.contains("PROPFIND")
+}

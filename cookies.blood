@@ -1,0 +1,111 @@
+/// The cookie store. It follows the browser rules (RFC 6265) through Blood's own `http.CookieJar`,
+/// but keeps plain rows, so the user can see and delete them.
+namespace vein
+
+@derive(std.Json, Eq, Show)
+pub struct Cookie {
+    pub name: str
+    pub value: str = ""
+    pub domain: str
+    pub path: str = "/"
+    /// Only for `domain` itself, not for names below it.
+    pub host_only: bool = true
+    pub secure: bool = false
+    pub http_only: bool = false
+    /// In seconds since 1970. `0` means that the server set no end.
+    pub expires: i64 = 0
+}
+
+/// `Set-Cookie` headers and the address that sent them.
+@derive(Eq, Show)
+pub struct Given { pub url: str, pub headers: Vec<str> }
+
+priv const MOST: u64 = 1000
+priv const MOST_PER_DOMAIN: u64 = 50
+
+priv struct Place { host: str, path: str, https: bool }
+
+priv fn place(url: str) -> Option<Place> {
+    let .Ok(u) = (try http.parse_url(url)) else { return .None }
+    let path = u.target.clone()
+    if (try path.find("?")) is .Ok(at) { path = path[..at].clone() }
+    .Some(Place { host: u.host.clone(), path, https: u.scheme is .Https })
+}
+
+/// The key only guards against made-up names that slow the jar down. A jar here is small and
+/// lives for one call, so a fixed key does.
+priv fn empty_jar() -> http.CookieJar { http.CookieJar.with_key(std.crypto.SipKey.from_bytes([7; 16])) }
+
+/// Puts `c` into `jar`, as if its own server had just set it.
+priv fn Cookie.put(c: Cookie, mut jar: http.CookieJar, now: i64) {
+    if c.expires != 0 && c.expires <= now { return }
+    let line = "${c.name}=${c.value}; Path=${c.path}"
+    if !c.host_only { line.push("; Domain=${c.domain}") }
+    if c.secure { line.push("; Secure") }
+    if c.http_only { line.push("; HttpOnly") }
+    if c.expires != 0 { line.push("; Max-Age=${c.expires - now}") }
+    let _ = jar.store_set_cookie(c.domain, "/", true, line, now)
+}
+
+/// The `Cookie` header for `url`, or `""`. `now` is in seconds since 1970.
+pub fn cookies_for(all: Vec<Cookie>, url: str, now: i64) -> str {
+    let .Some(at) = place(url) else { return "" }
+    let jar = empty_jar()
+    for c in all { c.put(mut jar, now) }
+    jar.cookie_header(at.host, at.path, at.https, now) ?? ""
+}
+
+/// The path that a `Set-Cookie` header names, or `""`.
+priv fn path_of_header(line: str) -> str {
+    let out: str = ""
+    let parts = line.split(";")
+    for i in 1..parts.len() {
+        let .Ok(eq) = (try parts[i].find("=")) else { continue }
+        if parts[i][..eq].trim().lower() == "path" { out = parts[i][eq + 1..].trim() }
+    }
+    if out.starts_with("/") { out } else { "" }
+}
+
+/// Files the cookies that a server set. Bad ones, such as for another site, are dropped.
+pub fn take_cookies(mut all: Vec<Cookie>, from: Given, now: i64) {
+    let .Some(at) = place(from.url) else { return }
+    for line in from.headers {
+        // First against everything: an http page may not replace a secure cookie.
+        let whole = empty_jar()
+        for c in all { c.put(mut whole, now) }
+        if !whole.store_set_cookie(at.host, at.path, at.https, line, now) { continue }
+        let alone = empty_jar()
+        let _ = alone.store_set_cookie(at.host, at.path, at.https, line, now)
+        if alone.is_empty() {
+            // An end in the past means "delete".
+            all = all.filter { c =>
+                let one = empty_jar()
+                c.put(mut one, now)
+                let _ = one.store_set_cookie(at.host, at.path, at.https, line, now)
+                !one.is_empty()
+            }
+            continue
+        }
+        let named = path_of_header(line)
+        let got = alone.matching_cookies(at.host, if named.is_empty() { at.path.clone() } else { named }, true, now)
+        if got.is_empty() { continue }
+        let c = Cookie {
+            name: got[0].name.clone(), value: got[0].value.clone(), domain: got[0].domain.clone(), path: got[0].path.clone()
+            host_only: got[0].host_only, secure: got[0].secure, http_only: got[0].http_only, expires: got[0].expires_at ?? 0
+        }
+        all = all.filter { o => !(o.name == c.name && o.domain == c.domain && o.path == c.path) }
+        let domain = c.domain.clone()
+        all.push(move c)
+        let near: u64 = 0
+        for o in all { if o.domain == domain { near += 1 } }
+        if near > MOST_PER_DOMAIN { drop_oldest(mut all, domain) }
+        if all.len() > MOST { let _ = try all.remove(0) }
+    }
+}
+
+priv fn drop_oldest(mut all: Vec<Cookie>, domain: str) {
+    for i in 0..all.len() { if all[i].domain == domain { let _ = try all.remove(i); return } }
+}
+
+/// Removes the cookies whose time is over.
+pub fn drop_expired(mut all: Vec<Cookie>, now: i64) { all = all.filter { c => c.expires == 0 || c.expires > now } }

@@ -1,0 +1,292 @@
+/// Reads the files of other tools: Postman, Insomnia, OpenAPI and curl. This file finds out what a
+/// text is, and holds what the readers share. Each reader has its own file.
+namespace vein
+
+/// Why nothing could be imported, in words for the user.
+pub struct BadImport { pub why: str }
+
+/// What an import found. `ws` holds only the new items.
+pub struct Import {
+    pub ws: Workspace = Workspace {}
+    /// Things Vein left out or changed, with how often.
+    priv notes: Map<str, u64> = Map.new()
+}
+
+/// Remembers something the user should know.
+pub fn Import.note(mut im: Import, text: str) { im.notes.insert(text.clone(), (im.notes.lookup(text) ?? 0) + 1) }
+
+/// What the user should know, one line each.
+pub fn Import.report(im: Import) -> Vec<str> {
+    let out: Vec<str> = []
+    for k in im.notes.keys_view() {
+        let n = im.notes.lookup(k) ?? 1
+        out.push(if n == 1 { k.clone() } else { "$k ($n times)" })
+    }
+    out
+}
+
+pub fn read_import(text: str) -> Import fails { BadImport } {
+    let raw = text.trim()
+    // Some editors write this mark at the start of a file.
+    if raw.starts_with("\u{feff}") { raw = raw[3..].trim() }
+    if raw.is_empty() { fail BadImport { why: "There is nothing to import." } }
+    let im = Import {}
+    if is_curl(raw) {
+        let .Some(r) = parse_curl(raw) else { fail BadImport { why: "This curl command has no address." } }
+        let home = im.ws.add_folder(0, Folder { id: 0, name: "Imported" })
+        let _ = im.ws.add(home, r.clone())
+        return im
+    }
+    // YAML may start with `{` too.
+    let json = if (try std.json.Doc.parse(raw)) is .Ok(_) { raw } else { yaml_to_json(raw)? }
+    match try std.json.Doc.parse(json) {
+        .Err(_) => fail BadImport { why: "This is not valid JSON or YAML." }
+        .Ok(doc) => {
+            let root = doc.root()
+            if root.get("collection") is .Some(c) && c.is_object() && c.get("item") is .Some(_) { root = c }
+            if root.get("swagger") is .Some(_) || root.get("openapi") is .Some(_) {
+                read_openapi(root, mut im)?
+            } else if root.get("item") is .Some(_) && root.get("info") is .Some(_) {
+                read_postman(root, mut im)
+            } else if root.get("values") is .Some(v) && v.is_array() {
+                read_postman_environment(root, mut im)
+            } else if word(root, "_type") == "export" && root.get("resources") is .Some(_) {
+                read_insomnia_4(root, mut im)
+            } else if word(root, "type").contains("insomnia.rest/") {
+                read_insomnia_5(root, mut im)?
+            } else if root.get("requests") is .Some(_) && root.get("order") is .Some(_) {
+                fail BadImport { why: "This is an old Postman collection (version 1). Export it from Postman as version 2.1." }
+            } else {
+                fail BadImport { why: "Vein does not know this file. It reads Postman 2.0 and 2.1, Insomnia 4 and 5, OpenAPI 3, Swagger 2 and curl." }
+            }
+        }
+    }
+    im.finish()
+    im
+}
+
+/// Checks that apply to every source.
+priv fn Import.finish(mut im: Import) {
+    let known = ["$$uuid", "$$guid", "$$randomUUID", "$$timestamp", "$$isoTimestamp", "$$randomInt"].to_vec()
+    let strange: Vec<str> = []
+    for r in im.ws.requests {
+        for text in all_texts(r) {
+            for name in names_in_text(text) { if name.starts_with("$$") && !known.contains(name) { strange.push(name.clone()) } }
+        }
+    }
+    for s in strange { im.note("Vein cannot make the value {{$s}}") }
+}
+
+priv fn all_texts(r: Request) -> Vec<str> {
+    let out: Vec<str> = [r.url.clone(), r.body.clone(), r.auth.token.clone(), r.auth.password.clone()]
+    for p in r.params { out.push(p.value.clone()) }
+    for p in r.headers { out.push(p.value.clone()) }
+    for p in r.form { out.push(p.value.clone()) }
+    out
+}
+
+/// The names in `{{ }}` in a text.
+pub fn names_in_text(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let at: u64 = 0
+    loop {
+        let .Ok(open) = (try text.find_from("{{", at)) else { return out }
+        let .Ok(close) = (try text.find_from("}}", open + 2)) else { return out }
+        out.push(text[open + 2..close].trim())
+        at = close + 2
+    }
+}
+
+/// The text of field `key`. A number or a truth value gives its own spelling. The rest gives `""`.
+priv fn word(n: std.json.DocNode, key: str) -> str {
+    if n.get(key) is .Some(v) { spelled(v) } else { "" }
+}
+
+priv fn spelled(n: std.json.DocNode) -> str {
+    if n.as_str() is .Some(s) { return s }
+    if n.is_number() || n.is_bool() { raw_text(n) } else { "" }
+}
+
+priv fn truth(n: std.json.DocNode, key: str) -> bool {
+    n.get(key) is .Some(v) && (v.as_bool() ?? false)
+}
+
+/// Rows from a list of `{ key or name, value, disabled }`.
+priv fn rows_of(n: std.json.DocNode, key: str) -> Vec<Pair> {
+    let out: Vec<Pair> = []
+    let .Some(list) = n.get(key) else { return out }
+    if !list.is_array() { return out }
+    let it = list.elems()
+    while it.next(list) is .Some(e) {
+        let name = word(e, "key")
+        if name.is_empty() { name = word(e, "name") }
+        // Postman 2.0 can call a variable's name `id`.
+        if name.is_empty() { name = word(e, "id") }
+        let value = word(e, "value")
+        if name.is_empty() && value.is_empty() { continue }
+        let on = !truth(e, "disabled") && !(e.get("enabled") is .Some(x) && x.as_bool() == .Some(false))
+        out.push(Pair { name, value, on, secret: word(e, "type") == "secret" })
+    }
+    out
+}
+
+priv fn put_content_type(mut r: Request, value: str) {
+    for h in r.headers { if h.on && h.name.lower() == "content-type" { return } }
+    r.headers.push(Pair { name: "Content-Type", value: value.clone() })
+}
+
+/// The method with this name. An empty name is GET, and `.None` is one that Vein cannot send.
+priv fn method_name(text: str) -> Option<str> {
+    let up = text.trim().upper()
+    if up.is_empty() { return .Some("GET") }
+    for m in METHODS { if m == up { return .Some(m.clone()) } }
+    .None
+}
+
+/// Moves the query of `r.url` into rows.
+priv fn split_query(mut r: Request) {
+    let .Ok(at) = (try r.url.find("?")) else { return }
+    let query = r.url[at + 1..].clone()
+    if (try query.find("#")) is .Ok(hash) { query = query[..hash].clone() }
+    r.url = r.url[..at].clone()
+    for part in query.split("&") {
+        if part.is_empty() { continue }
+        let name = part.clone()
+        let value: str = ""
+        if (try part.find("=")) is .Ok(cut) { name = part[..cut].clone(); value = part[cut + 1..].clone() }
+        r.params.push(Pair { name: unescape(name), value: unescape(value) })
+    }
+}
+
+/// Undoes `%20` and `+`. Text that is not a valid code stays as it is.
+priv fn unescape(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == '+' { out.push_byte(' '); i += 1; continue }
+        if b == '%' && i + 2 < text.len() && hex(text.byte(i + 1)) is .Some(a) && hex(text.byte(i + 2)) is .Some(c) {
+            out.push_byte((a * 16 + c).to_u8())
+            i += 3
+            continue
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    out.to_str() ?? text.clone()
+}
+
+priv fn hex(b: u8) -> Option<u64> {
+    if b >= '0' && b <= '9' { return .Some((b - '0').to_u64()) }
+    if b >= 'a' && b <= 'f' { return .Some((b - 'a').to_u64() + 10) }
+    if b >= 'A' && b <= 'F' { return .Some((b - 'A').to_u64() + 10) }
+    .None
+}
+
+/// Puts values for `:name` parts of a path. A part without a value becomes `{{name}}`.
+priv fn fill_path(url: str, values: Vec<Pair>) -> str {
+    let parts = url.split("/")
+    for i in 0..parts.len() {
+        if !parts[i].starts_with(":") || parts[i].len() < 2 { continue }
+        let name = parts[i][1..].clone()
+        let value = "{{$name}}"
+        for p in values { if p.name == name && !p.value.is_empty() { value = p.value.clone() } }
+        parts[i] = value
+    }
+    std.text.join(parts, "/")
+}
+
+/// Adds everything in `im` to `w`. Returns the first new request, or `0`.
+pub fn Workspace.merge(mut w: Workspace, im: Import) -> u64 {
+    let ids: Map<u64, u64> = Map.new()
+    let first: u64 = 0
+    for row in im.ws.rows(true, "") {
+        if row.folder {
+            let f = im.ws.folders[row.at].clone()
+            let parent = ids.lookup(f.parent) ?? 0
+            // Many folders at once are easier to scan when they are closed.
+            f.open = parent == 0
+            let id = w.add_folder(parent, move f)
+            ids.insert(row.id, id)
+        } else {
+            let r = im.ws.requests[row.at].clone()
+            let home = ids.lookup(r.folder) ?? 0
+            let id = w.add(home, move r)
+            if first == 0 { first = id }
+        }
+    }
+    for e in im.ws.environments {
+        let name = e.name.clone()
+        let n: u64 = 2
+        while w.has_environment(name) { name = "${e.name} $n"; n += 1 }
+        w.environments.push(Environment { name, vars: e.vars.clone() })
+    }
+    first
+}
+
+pub fn Workspace.has_environment(w: Workspace, name: str) -> bool {
+    for e in w.environments { if e.name == name { return true } }
+    false
+}
+
+/// The most JSON that a YAML text can become. It stops texts whose aliases multiply.
+priv const MAX_JSON: u64 = 67_108_864
+
+/// Rewrites YAML as JSON, so each format has one reader.
+pub fn yaml_to_json(text: str) -> str fails { BadImport } {
+    match try yaml.parse(text) {
+        .Err(e) => fail BadImport { why: "This is not valid YAML. Line ${e.line}: ${e.msg}" }
+        .Ok(doc) => {
+            let .Some(root) = doc.root_id() else { fail BadImport { why: "This YAML file is empty." } }
+            if doc.kind(root) is .Scalar { fail BadImport { why: "Vein does not know this text. Paste a whole file, or a curl command." } }
+            let out = std.bytes.Bytes.new()
+            push_yaml(doc, root, 0, mut out)?
+            out.to_str() ?? ""
+        }
+    }
+}
+
+priv fn push_yaml(doc: yaml.Doc, id: yaml.NodeId, depth: u64, mut out: std.bytes.Bytes) fails { BadImport } {
+    if out.len() > MAX_JSON || depth > 100 { fail BadImport { why: "This YAML file is too large or too deep." } }
+    match doc.kind(id) {
+        .Map => {
+            out.push_byte('{')
+            let first = true
+            let at = doc.first_child(id)
+            while at is .Some(key) {
+                let .Some(value) = doc.next_child(id, key) else { break }
+                if !first { out.push_byte(',') }
+                first = false
+                std.json.push_str(mut out, doc.as_str(key) ?? "")
+                out.push_byte(':')
+                push_yaml(doc, value, depth + 1, mut out)?
+                at = doc.next_child(id, value)
+            }
+            out.push_byte('}')
+        }
+        .Seq => {
+            out.push_byte('[')
+            let first = true
+            let at = doc.first_child(id)
+            while at is .Some(e) {
+                if !first { out.push_byte(',') }
+                first = false
+                push_yaml(doc, e, depth + 1, mut out)?
+                at = doc.next_child(id, e)
+            }
+            out.push_byte(']')
+        }
+        .Alias => if doc.resolve(id) is .Some(to) { push_yaml(doc, to, depth + 1, mut out)? } else { out.push_str("null") }
+        .Doc => if doc.first_child(id) is .Some(c) { push_yaml(doc, c, depth + 1, mut out)? } else { out.push_str("null") }
+        .Scalar => {
+            let text = doc.as_str(id) ?? ""
+            let bare = doc.scalar_style(id) is .Plain
+            if bare && doc.is_null(id) { out.push_str("null") } else if bare && doc.as_bool(id) is .Some(b) {
+                out.push_str(if b { "true" } else { "false" })
+            } else if bare && doc.as_f64(id) is .Some(_) && (try std.json.Doc.parse(text)) is .Ok(_) {
+                // The text itself, so a long number keeps every digit.
+                out.push_str(text)
+            } else { std.json.push_str(mut out, text) }
+        }
+    }
+}

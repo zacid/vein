@@ -1,0 +1,329 @@
+/// How a workspace looks as files. It is made for Git: one small file per request, stable names,
+/// one body line per text line, and no passwords. Nothing here touches the disk.
+///
+///     collections/<collection>/folder.json
+///     collections/<collection>/<request>.json
+///     collections/<collection>/<folder>/...
+///     environments/<environment>.json
+namespace vein
+
+/// A file, with its path below the workspace folder. Paths use `/` on every system.
+@derive(Eq, Show)
+pub struct File { pub path: str, pub text: str }
+
+@derive(std.Json)
+priv struct RequestFile {
+    name: str = ""
+    seq: u64 = 0
+    method: str = "GET"
+    url: str = ""
+    @std.Json(omit_empty) params: Vec<Pair> = []
+    @std.Json(omit_empty) headers: Vec<Pair> = []
+    auth: Auth = Auth {}
+    body_kind: BodyKind = .None
+    /// One entry per line, so a Git diff shows the line that changed.
+    @std.Json(omit_empty) body: Vec<str> = []
+    @std.Json(omit_empty) form: Vec<Pair> = []
+    @std.Json(omit_empty) saves: Vec<Pair> = []
+}
+
+@derive(std.Json)
+priv struct FolderFile {
+    name: str = ""
+    seq: u64 = 0
+    @std.Json(omit_empty) vars: Vec<Pair> = []
+    auth: Auth = Auth {}
+}
+
+@derive(std.Json)
+priv struct EnvironmentFile {
+    name: str = ""
+    vars: Vec<Pair> = []
+}
+
+/// Names Windows keeps for devices, and the one Vein keeps for a folder's own file.
+const TAKEN: [str; 23] = [
+    "folder", "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8", "com9",
+    "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
+]
+
+priv const SLUG_MAX: u64 = 60
+
+/// A file name for `name` that every system accepts: lower case, with `-` for the rest.
+pub fn slug(name: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let dash = false
+    let low = name.lower()
+    for i in 0..low.len() {
+        let b = low.byte(i)
+        if (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b >= 128 {
+            if dash && out.len() > 0 { out.push_byte('-') }
+            dash = false
+            out.push_byte(b)
+        } else { dash = true }
+    }
+    let text = out.to_str() ?? ""
+    if text.len() > SLUG_MAX { text = text[..text.floor_char_boundary(SLUG_MAX)].clone() }
+    while text.ends_with("-") { text = text[..text.len() - 1].clone() }
+    if text.is_empty() { text = "untitled" }
+    for t in TAKEN { if t == text { return "$text-1" } }
+    text
+}
+
+priv fn unique(name: str, used: Vec<str>) -> str {
+    let base = slug(name)
+    if !used.contains(base) { return base }
+    let n: u64 = 2
+    while used.contains("$base-$n") { n += 1 }
+    "$base-$n"
+}
+
+/// Gives a file name to every item that has none, or has the same one as a neighbour. Names in
+/// `blocked` belong to files Vein could not read, so nothing may replace them.
+pub fn Workspace.name_files(mut w: Workspace, blocked: Vec<str>) {
+    // Parents come first: a child's path needs its parent's name.
+    let queue: Vec<u64> = [0]
+    let at: u64 = 0
+    while at < queue.len() {
+        let parent = queue[at]
+        at += 1
+        let dir = w.dir_of(parent)
+        let used: Vec<str> = []
+        for i in 0..w.folders.len() {
+            if w.folders[i].parent != parent || w.folders[i].file.is_empty() { continue }
+            if used.contains(w.folders[i].file.lower()) { w.folders[i].file = "" } else { used.push(w.folders[i].file.lower()) }
+        }
+        // A folder that holds an unreadable file keeps its name. Only a new one must stay away.
+        for name in names_in(blocked, dir, true) { used.push(name.clone()) }
+        for i in 0..w.folders.len() {
+            if w.folders[i].parent != parent { continue }
+            if w.folders[i].file.is_empty() {
+                w.folders[i].file = unique(w.folders[i].name, used)
+                used.push(w.folders[i].file.clone())
+            }
+            queue.push(w.folders[i].id)
+        }
+        if parent == 0 { continue }
+        let files = names_in(blocked, dir, false)
+        for i in 0..w.requests.len() {
+            if w.requests[i].folder != parent || w.requests[i].file.is_empty() { continue }
+            if files.contains(w.requests[i].file.lower()) { w.requests[i].file = "" } else { files.push(w.requests[i].file.lower()) }
+        }
+        for i in 0..w.requests.len() {
+            if w.requests[i].folder != parent || !w.requests[i].file.is_empty() { continue }
+            w.requests[i].file = unique(w.requests[i].name, files)
+            files.push(w.requests[i].file.clone())
+        }
+    }
+    let used = names_in(blocked, "environments", false)
+    for i in 0..w.environments.len() {
+        if w.environments[i].file.is_empty() { continue }
+        if used.contains(w.environments[i].file.lower()) { w.environments[i].file = "" } else { used.push(w.environments[i].file.lower()) }
+    }
+    for i in 0..w.environments.len() {
+        if !w.environments[i].file.is_empty() { continue }
+        w.environments[i].file = unique(w.environments[i].name, used)
+        used.push(w.environments[i].file.clone())
+    }
+}
+
+/// The names that `blocked` paths use directly in `dir`: of folders, or of `.json` files.
+priv fn names_in(blocked: Vec<str>, dir: str, folders: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in blocked {
+        if !p.starts_with("$dir/") { continue }
+        let rest = p[dir.len() + 1..].lower()
+        let cut = try rest.find("/")
+        if folders {
+            if cut is .Ok(k) { out.push(rest[..k].clone()) }
+        } else if cut is .Err(_) && rest.ends_with(".json") { out.push(rest[..rest.len() - 5].clone()) }
+    }
+    out
+}
+
+/// The path of folder `id`. `0` is the folder of all collections.
+pub fn Workspace.dir_of(w: Workspace, id: u64) -> str {
+    let out: str = "collections"
+    let chain = w.chain(id)
+    let k = chain.len()
+    while k > 0 {
+        k -= 1
+        if w.find_folder(chain[k]) is .Some(i) { out.push("/"); out.push(w.folders[i].file) }
+    }
+    out
+}
+
+/// The path of request `id`, or `""`.
+pub fn Workspace.path_of(w: Workspace, id: u64) -> str {
+    if w.find(id) is .Some(i) { return "${w.dir_of(w.requests[i].folder)}/${w.requests[i].file}.json" }
+    if w.find_folder(id) is .Some(_) { return "${w.dir_of(id)}/folder.json" }
+    ""
+}
+
+/// A typed-in secret stays on this computer. A variable such as `{{token}}` is no secret.
+priv fn is_typed(text: str) -> bool { !text.is_empty() && !text.contains("{{") }
+
+priv fn hide_auth(a: Auth, path: str, mut secrets: Map<str, str>) -> Auth {
+    let out = a.clone()
+    if is_typed(a.token) { secrets.insert("$path#token", a.token.clone()); out.token = "" }
+    if is_typed(a.password) { secrets.insert("$path#password", a.password.clone()); out.password = "" }
+    out
+}
+
+priv fn show_auth(mut a: Auth, path: str, secrets: Map<str, str>) {
+    if a.token.is_empty() && secrets.lookup("$path#token") is .Some(t) { a.token = t }
+    if a.password.is_empty() && secrets.lookup("$path#password") is .Some(t) { a.password = t }
+}
+
+/// The key of a secret row. Two rows can share a name, so the later ones get a number.
+priv fn row_key(path: str, rows: Vec<Pair>, at: u64) -> str {
+    let n: u64 = 0
+    for i in 0..at { if rows[i].name == rows[at].name { n += 1 } }
+    if n == 0 { "$path#var:${rows[at].name}" } else { "$path#var:${rows[at].name}#$n" }
+}
+
+priv fn hide_rows(rows: Vec<Pair>, path: str, mut secrets: Map<str, str>) -> Vec<Pair> {
+    let out = rows.clone()
+    for i in 0..rows.len() {
+        if !rows[i].secret { continue }
+        if !rows[i].value.is_empty() { secrets.insert(row_key(path, rows, i), rows[i].value.clone()) }
+        out[i].value = ""
+    }
+    out
+}
+
+priv fn show_rows(mut rows: Vec<Pair>, path: str, secrets: Map<str, str>) {
+    for i in 0..rows.len() {
+        if rows[i].secret && rows[i].value.is_empty() && secrets.lookup(row_key(path, rows, i)) is .Some(v) {
+            rows[i].value = v
+        }
+    }
+}
+
+priv fn pretty(raw: str) -> str {
+    let out = std.json.format_pretty(raw) ?? raw.clone()
+    out.push("\n")
+    out
+}
+
+/// Every file of the workspace, in a fixed order. Secrets go into `secrets` instead. Call
+/// `name_files` first.
+pub fn Workspace.to_files(w: Workspace, mut secrets: Map<str, str>) -> Vec<File> {
+    let out: Vec<File> = []
+    for f in w.folders {
+        let path = w.path_of(f.id)
+        let text = pretty(std.json.encode(FolderFile {
+            name: f.name.clone(), seq: f.seq, vars: hide_rows(f.vars, path, mut secrets), auth: hide_auth(f.auth, path, mut secrets)
+        }))
+        out.push(File { path, text })
+    }
+    for r in w.requests {
+        let path = w.path_of(r.id)
+        let text = pretty(std.json.encode(RequestFile {
+            name: r.name.clone(), seq: r.seq, method: r.method.clone(), url: r.url.clone()
+            params: r.params.clone(), headers: r.headers.clone(), auth: hide_auth(r.auth, path, mut secrets)
+            body_kind: r.body_kind, body: if r.body.is_empty() { [] } else { r.body.split("\n") }
+            form: r.form.clone(), saves: r.saves.clone()
+        }))
+        out.push(File { path, text })
+    }
+    for e in w.environments {
+        let path = "environments/${e.file}.json"
+        let text = pretty(std.json.encode(EnvironmentFile { name: e.name.clone(), vars: hide_rows(e.vars, path, mut secrets) }))
+        out.push(File { path, text })
+    }
+    out
+}
+
+/// A workspace read from files, and the paths that could not be read.
+pub struct Opened { pub ws: Workspace, pub bad: Vec<str> = [] }
+
+/// The folder at `dir`, made with the folders around it when it is new.
+priv fn Workspace.folder_at(mut w: Workspace, mut dirs: Map<str, u64>, dir: str) -> u64 {
+    if dir == "collections" { return 0 }
+    if dirs.lookup(dir) is .Some(id) { return id }
+    let parts = dir.split("/")
+    let file = parts[parts.len() - 1].clone()
+    let up = dir[..dir.len() - file.len() - 1].clone()
+    let parent = w.folder_at(mut dirs, up)
+    let id = w.add_folder(parent, Folder { id: 0, name: file.clone() })
+    let last = w.folders.len() - 1
+    w.folders[last].file = move file
+    w.folders[last].seq = 0
+    dirs.insert(dir.clone(), id)
+    id
+}
+
+/// Reads a workspace. A bad file is reported and left out, so one mistake or an unfinished Git
+/// merge does not hide the rest.
+pub fn open_files(files: Vec<File>, secrets: Map<str, str>) -> Opened {
+    let w = Workspace {}
+    let bad: Vec<str> = []
+    let dirs: Map<str, u64> = Map.new()
+    for f in files {
+        if !f.path.ends_with(".json") { continue }
+        let parts = f.path.split("/")
+        let n = parts.len()
+        let leaf = parts[n - 1][..parts[n - 1].len() - 5].clone()
+        if parts[0] == "environments" && n == 2 {
+            match try std.json.decode<EnvironmentFile>(f.text) {
+                .Err(_) => bad.push(f.path.clone())
+                .Ok(e) => {
+                    let vars = e.vars.clone()
+                    show_rows(mut vars, f.path, secrets)
+                    w.environments.push(Environment { file: leaf.clone(), name: or_name(e.name, leaf), vars })
+                }
+            }
+        } else if parts[0] == "collections" && n > 2 {
+            let dir = f.path[..f.path.len() - parts[n - 1].len() - 1].clone()
+            if leaf == "folder" {
+                match try std.json.decode<FolderFile>(f.text) {
+                    .Err(_) => bad.push(f.path.clone())
+                    .Ok(d) => {
+                        let id = w.folder_at(mut dirs, dir)
+                        let .Some(i) = w.find_folder(id) else { continue }
+                        w.folders[i].name = or_name(d.name, w.folders[i].file)
+                        w.folders[i].seq = d.seq
+                        let vars = d.vars.clone()
+                        show_rows(mut vars, f.path, secrets)
+                        w.folders[i].vars = move vars
+                        let auth = d.auth.clone()
+                        show_auth(mut auth, f.path, secrets)
+                        w.folders[i].auth = move auth
+                    }
+                }
+            } else {
+                match try std.json.decode<RequestFile>(f.text) {
+                    .Err(_) => bad.push(f.path.clone())
+                    .Ok(r) => {
+                        let id = w.folder_at(mut dirs, dir)
+                        let auth = r.auth.clone()
+                        show_auth(mut auth, f.path, secrets)
+                        let _ = w.add(id, Request {
+                            id: 0, name: or_name(r.name, leaf), method: r.method.clone(), url: r.url.clone()
+                            params: r.params.clone(), headers: r.headers.clone(), auth
+                            body_kind: r.body_kind, body: std.text.join(r.body, "\n")
+                            form: r.form.clone(), saves: r.saves.clone()
+                        })
+                        let last = w.requests.len() - 1
+                        w.requests[last].file = leaf.clone()
+                        w.requests[last].seq = r.seq
+                    }
+                }
+            }
+        }
+    }
+    w.folders.sort_by { a, b => order(a.seq, a.name, b.seq, b.name) }
+    w.requests.sort_by { a, b => order(a.seq, a.name, b.seq, b.name) }
+    w.environments.sort_by { a, b => order(0, a.name, 0, b.name) }
+    Opened { ws: w, bad }
+}
+
+priv fn order(a: u64, a_name: str, b: u64, b_name: str) -> std.Ordering {
+    if a != b { return if a < b { .Less } else { .Greater } }
+    let x = a_name.lower()
+    let y = b_name.lower()
+    if x < y { .Less } else if y < x { .Greater } else { .Equal }
+}
+
+priv fn or_name(name: str, file: str) -> str { if name.is_empty() { file.clone() } else { name.clone() } }

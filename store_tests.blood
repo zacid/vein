@@ -1,0 +1,250 @@
+namespace vein
+
+priv fn first_time() -> (Store, Workspace) needs { std.sys.Fs } {
+    let (s, l) = open_store("/v")
+    (move s, l.ws.clone())
+}
+
+priv fn text_of(path: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text("/v/$path") ?? "" }
+
+priv fn id_of(w: Workspace, name: str) -> u64 {
+    for r in w.requests { if r.name == name { return r.id } }
+    for f in w.folders { if f.name == name { return f.id } }
+    0
+}
+
+test "file names are safe on every system" {
+    assert slug("Get a todo!") == "get-a-todo"
+    assert slug("  ../../etc/passwd ") == "etc-passwd"
+    assert slug("CON") == "con-1" && slug("folder") == "folder-1"
+    assert slug("???") == "untitled" && slug("") == "untitled"
+    assert slug("Größe 1") == "größe-1"
+    let long: str = ""
+    for _ in 0..80u64 { long.push("é") }
+    assert slug(long).len() == 60
+}
+
+test "a new workspace is written as one file per request, and read back the same" {
+    provide { std.sys.MemFs } {
+        let (s, w) = first_time()
+        assert !std.sys.Fs.exists("/v/workspace")?
+        assert s.save(mut w, Extra {})? == ""
+        assert text_of("workspace/collections/getting-started/get-a-todo.json").contains("{{base_url}}/todos/1")
+        assert text_of("workspace/collections/getting-started/create-a-post.json").contains("    \"  \\\"userId\\\": 1\",\n")
+        assert text_of("workspace/environments/demo.json").contains("base_url")
+        let (_, again) = first_time()
+        assert again == w || again.requests == w.requests && again.folders == w.folders && again.environments == w.environments
+        assert again.active_env == 1
+    }
+}
+
+test "opening and saving writes nothing when nothing changed" {
+    provide { std.sys.MemFs } {
+        let (s, w) = first_time()
+        let _ = s.save(mut w, Extra {})?
+        // Someone formatted a file by hand.
+        let path = "/v/workspace/collections/getting-started/get-a-todo.json"
+        let mine = "{ \"name\": \"Get a todo\", \"url\": \"https://a.test\", \"seq\": 1, \"note\": \"kept\" }"
+        std.sys.write_text(path, mine)?
+        let (s2, w2) = first_time()
+        assert w2.requests[0].url == "https://a.test" && w2.requests[0].auth.kind is .Inherit
+        let _ = s2.save(mut w2, Extra {})?
+        assert std.sys.Fs.read_text(path)? == mine
+        w2.requests[0].url = "https://b.test"
+        let _ = s2.save(mut w2, Extra {})?
+        assert std.sys.Fs.read_text(path)?.contains("b.test")
+    }
+}
+
+test "typed secrets stay out of the workspace folder and come back" {
+    provide { std.sys.MemFs } {
+        let (s, w) = first_time()
+        w.requests[0].auth = Auth { kind: .Bearer, token: "tok-1" }
+        w.requests[1].auth = Auth { kind: .Bearer, token: "{{token}}" }
+        w.folders[0].auth = Auth { kind: .Basic, user: "ada", password: "pw-1" }
+        w.environments[0].vars.push(Pair { name: "key", value: "sec-1", secret: true })
+        w.environments[0].vars.push(Pair { name: "key", value: "sec-2", secret: true, on: false })
+        let _ = s.save(mut w, Extra {})?
+        for f in read_tree("/v/workspace")? {
+            assert !f.text.contains("tok-1") && !f.text.contains("pw-1") && !f.text.contains("sec-")
+        }
+        assert text_of("workspace/collections/getting-started/search-comments.json").contains("{{token}}")
+        let (_, back) = first_time()
+        assert back.requests == w.requests && back.folders == w.folders && back.environments == w.environments
+    }
+}
+
+test "renaming, moving and deleting change the right files only" {
+    provide { std.sys.MemFs } {
+        let (s, w) = first_time()
+        let sub = w.add_folder(w.folders[0].id, Folder { id: 0, name: "Admin" })
+        let twin = w.add(sub, Request { id: 0, name: "Get a todo", url: "u2", auth: Auth { kind: .Bearer, token: "t" } })
+        let _ = s.save(mut w, Extra {})?
+        std.sys.write_text("/v/workspace/collections/getting-started/admin/notes.txt", "mine")?
+        w.move_to(twin, w.folders[0].id)
+        let _ = s.save(mut w, Extra {})?
+        assert text_of("workspace/collections/getting-started/get-a-todo-2.json").contains("u2")
+        assert !std.sys.Fs.exists("/v/workspace/collections/getting-started/admin/get-a-todo.json")?
+        let gone = w.remove(sub)
+        assert gone == [sub]
+        let _ = s.save(mut w, Extra {})?
+        // The user's own file keeps the folder alive.
+        assert text_of("workspace/collections/getting-started/admin/notes.txt") == "mine"
+        std.sys.Fs.remove("/v/workspace/collections/getting-started/admin/notes.txt")?
+        let (_, back) = first_time()
+        assert back.requests.len() == 4 && back.folders.len() == 1
+        assert back.requests[3].auth.token == "t"
+        for id in w.remove(w.folders[0].id) { assert id != 0 }
+        let _ = s.save(mut w, Extra {})?
+        assert !std.sys.Fs.exists("/v/workspace/collections/getting-started")? || std.sys.Fs.list("/v/workspace/collections/getting-started")?.len() == 1
+    }
+}
+
+test "a file that another program changed is copied before Vein replaces or removes it" {
+    provide { std.sys.MemFs } {
+        let (s, w) = first_time()
+        let _ = s.save(mut w, Extra {})?
+        std.sys.write_text("/v/workspace/collections/getting-started/get-a-todo.json", "{\"url\":\"theirs\"}")?
+        std.sys.write_text("/v/workspace/collections/getting-started/search-comments.json", "{\"url\":\"theirs-2\"}")?
+        w.requests[0].url = "mine"
+        let _ = w.remove(w.requests[1].id)
+        assert s.save(mut w, Extra {})?.contains("2 file")
+        assert text_of("workspace/collections/getting-started/get-a-todo.json").contains("mine")
+        let kept: str = ""
+        for e in std.sys.Fs.list("/v/replaced")? { kept.push(text_of("replaced/${e.name}")) }
+        assert kept.contains("theirs\"") && kept.contains("theirs-2")
+    }
+}
+
+test "a broken file is reported, never replaced, and the rest opens" {
+    provide { std.sys.MemFs } {
+        let (s, w) = first_time()
+        w.requests[0].auth = Auth { kind: .Bearer, token: "tok" }
+        let _ = s.save(mut w, Extra {})?
+        let path = "/v/workspace/collections/getting-started/get-a-todo.json"
+        let good = std.sys.Fs.read_text(path)?
+        std.sys.write_text(path, "<<<<<<< HEAD\n{}")?
+        let (s2, l) = open_store("/v")
+        assert l.why.contains("get-a-todo") && l.ws.requests.len() == 2
+        let w2 = l.ws.clone()
+        let _ = w2.add(w2.folders[0].id, Request { id: 0, name: "Get a todo" })
+        let _ = s2.save(mut w2, Extra {})?
+        assert std.sys.Fs.read_text(path)?.starts_with("<<<<<<<")
+        assert std.sys.Fs.exists("/v/workspace/collections/getting-started/get-a-todo-2.json")?
+        // Once the merge is finished, the request is back with its secret.
+        std.sys.write_text(path, good)?
+        let .Some(fixed) = s2.refresh(w2, Extra {}) else { assert false; return }
+        assert fixed.ws.requests.len() == 4
+        let .Some(i) = fixed.ws.find(id_of(fixed.ws, "Get a todo")) else { assert false; return }
+        assert fixed.ws.requests[i].auth.token == "tok"
+    }
+}
+
+test "changes on disk are picked up, ids stay, and secrets survive a branch switch" {
+    provide { std.sys.MemFs } {
+        let (s, w) = first_time()
+        w.requests[1].auth = Auth { kind: .Bearer, token: "tok" }
+        let _ = s.save(mut w, Extra {})?
+        assert s.refresh(w, Extra {}) is .None
+        let path = "/v/workspace/collections/getting-started/search-comments.json"
+        let theirs = std.sys.Fs.read_text(path)?
+        std.sys.Fs.remove(path)?
+        std.sys.write_text("/v/workspace/collections/getting-started/new.json", "{\"name\":\"New\",\"url\":\"n\",\"seq\":9}")?
+        let .Some(l) = s.refresh(w, Extra {}) else { assert false; return }
+        let w2 = l.ws.clone()
+        assert w2.requests.len() == 3
+        assert id_of(w2, "Create a post") == id_of(w, "Create a post") && id_of(w2, "Get a todo") == 2
+        assert !w.requests.is_empty() && id_of(w2, "New") >= w.next_id
+        w2.requests[0].url = "changed"
+        let _ = s.save(mut w2, Extra {})?
+        std.sys.write_text(path, theirs)?
+        let .Some(back) = s.refresh(w2, Extra {}) else { assert false; return }
+        let .Some(i) = back.ws.find(id_of(back.ws, "Search comments")) else { assert false; return }
+        assert back.ws.requests[i].auth.token == "tok"
+        assert s.refresh(back.ws, Extra {}) is .None
+    }
+}
+
+const OLD: str = "{\"version\":1,\"next_id\":4,\"collections\":[{\"name\":\"API\",\"open\":false,\"requests\":[{\"id\":1,\"name\":\"Login\",\"method\":\"POST\",\"url\":\"{{h}}/in\",\"auth\":\"Basic\",\"user\":\"ada\",\"password\":\"pw\",\"body_kind\":\"Json\",\"body\":\"{\\n}\",\"headers\":[{\"name\":\"X\",\"value\":\"1\",\"on\":false}]},{\"id\":3,\"name\":\"Login\",\"auth\":\"None\"}]},{\"name\":\"API\",\"requests\":[]}],\"environments\":[{\"name\":\"Dev\",\"vars\":[{\"name\":\"h\",\"value\":\"localhost\",\"on\":true}]}],\"active_env\":1,\"light\":true}"
+
+test "a Vein 0.1 workspace moves over whole, once, and the old file is kept" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/v")?
+        std.sys.write_text("/v/workspace.json", OLD)?
+        // Left over from a crash in the middle of an earlier try.
+        std.sys.Fs.make_dir_all("/v/workspace.new/collections/zzz")?
+        std.sys.write_text("/v/workspace.new/collections/zzz/a.json", "{}")?
+        let (_, l) = open_store("/v")
+        assert l.why.is_empty()
+        for round in 0..2u64 {
+            let (_, again) = open_store("/v")
+            let w = again.ws.clone()
+            assert w.light && w.active_env == 1 && w.folders.len() == 2 && w.requests.len() == 2
+            assert w.requests[0].name == "Login" && w.requests[0].body == "{\n}" && !w.requests[0].headers[0].on
+            assert w.requests[0].auth == Auth { kind: .Basic, user: "ada", password: "pw" }
+            assert w.requests[1].auth.kind is .None
+            assert !w.folders[0].open && w.folders[1].open
+            assert std.sys.Fs.read_text("/v/workspace.v1.json")? == OLD && round < 2
+        }
+        assert !std.sys.Fs.exists("/v/workspace.json")? && !std.sys.Fs.exists("/v/workspace.new")?
+    }
+}
+
+test "damaged data is copied, and never written over" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/v")?
+        std.sys.write_text("/v/workspace.json", "{broken")?
+        let (_, l) = open_store("/v")
+        assert l.why.contains("damaged") && std.sys.Fs.read_text("/v/workspace.damaged.json")? == "{broken"
+        std.sys.Fs.remove("/v/workspace.json")?
+        std.sys.write_text("/v/local.json", "{oops")?
+        let (s, l2) = open_store("/v")
+        assert l2.why.contains("secrets") && !s.locked && std.sys.Fs.read_text("/v/local.damaged.json")? == "{oops"
+    }
+}
+
+test "a broken folder file keeps its folder in place and its settings on disk" {
+    provide { std.sys.MemFs } {
+        let (s, w) = first_time()
+        w.folders[0].auth = Auth { kind: .Bearer, token: "tok" }
+        let _ = s.save(mut w, Extra {})?
+        let path = "/v/workspace/collections/getting-started/folder.json"
+        let good = std.sys.Fs.read_text(path)?
+        std.sys.write_text(path, "{oops")?
+        let (s2, l) = open_store("/v")
+        let w2 = l.ws.clone()
+        assert w2.requests.len() == 3 && w2.folders.len() == 1
+        w2.requests[0].url = "changed"
+        let _ = s2.save(mut w2, Extra {})?
+        assert std.sys.Fs.read_text(path)? == "{oops" && !std.sys.Fs.exists("/v/workspace/collections/getting-started-2")?
+        std.sys.write_text(path, good)?
+        let .Some(fixed) = s2.refresh(w2, Extra {}) else { assert false; return }
+        assert fixed.ws.folders[0].auth.token == "tok" && fixed.ws.folders[0].name == "Getting started"
+    }
+}
+
+test "a name that changes only its case keeps its file" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/v/workspace/collections/API")?
+        std.sys.write_text("/v/workspace/collections/API/Ping.json", "{\"url\":\"u\"}")?
+        let (s, w) = first_time()
+        assert w.folders[0].name == "API" && w.requests[0].name == "Ping"
+        w.folders[0].file = ""
+        w.requests[0].file = ""
+        assert s.save(mut w, Extra {})? == ""
+        assert text_of("workspace/collections/api/ping.json").contains("\"u\"")
+        assert !std.sys.Fs.exists("/v/workspace/collections/API/Ping.json")?
+    }
+}
+
+test "the open request, saved values and cookies come back" {
+    provide { std.sys.MemFs } {
+        let (s, w) = first_time()
+        let x = Extra { current: 3, saved: [Saved { env: "Demo", name: "id", value: "7" }], cookies: [Cookie { name: "a", domain: "x.test" }], w: 1300.0, h: 800.0 }
+        let _ = s.save(mut w, x)?
+        let (_, l) = open_store("/v")
+        assert l.ws.id_at(l.local.current) == 3 && l.local.saved == x.saved && l.local.cookies == x.cookies
+        assert l.local.width == 1300 && l.local.height == 800
+        assert l.ws.id_at("nowhere") == 0
+    }
+}

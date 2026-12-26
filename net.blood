@@ -1,0 +1,142 @@
+/// Sends requests on worker threads, so a slow server never freezes the window.
+namespace vein
+
+/// Largest response Vein reads, and the most of it that the viewer shows.
+const MAX_REPLY: u64 = 33_554_432
+const MAX_SHOWN: u64 = 2_097_152
+
+/// The most redirects that Vein follows for one request.
+const MAX_HOPS: u64 = 10
+
+pub struct Job { pub job: u64, pub request: u64, pub method: str, pub req: http.ClientRequest, pub cookies: Vec<Cookie> = [] }
+
+/// What came back: a response, or `error` when there was none.
+pub struct Reply {
+    pub error: str = ""
+    pub status: u64 = 0
+    pub ms: u64 = 0
+    pub size: u64 = 0
+    pub method: str = ""
+    /// Where the answer came from, after redirects.
+    pub url: str = ""
+    pub headers: Vec<Pair> = []
+    pub text: str = ""
+    pub json: bool = false
+    /// Shown above the body, such as "showing the first 2 MB".
+    pub note: str = ""
+    /// The cookies that servers set on the way.
+    pub cookies: Vec<Given> = []
+}
+
+pub struct Done { pub job: u64, pub request: u64, pub reply: Reply }
+
+/// Says what went wrong, and what the user can do about it.
+pub fn explain(e: http.ClientError) -> str {
+    let raw = e.describe()
+    match e {
+        .Request { kind, .. } => match kind {
+            .Dns { host, .. } => "Could not find the server \"$host\". Check the address and your connection."
+            .Connect { .. } => "Could not connect to the server. Check that it is running and that the port is right.\n\n$raw"
+            .Timeout { .. } => "The server took too long to answer.\n\n$raw"
+            .Cancelled => "Cancelled."
+            .Tls { detail, .. } => {
+                if raw.contains("UnknownIssuer") {
+                    "This computer does not trust the server's certificate.\n\nOn Windows, open the address in Edge once and then try again: Windows adds some root certificates only when they are first needed.\n\n$raw"
+                } else if raw.contains("ServerHello") {
+                    "The secure connection failed. Vein needs TLS 1.3, and this server may only support an older version.\n\n$raw"
+                } else { "The secure connection failed.\n\n$detail" }
+            }
+            _ => raw
+        }
+        .Response { kind, .. } => match kind {
+            .BodyTooLarge { .. } => "The response is larger than 32 MB, which is the most Vein reads."
+            _ => raw
+        }
+    }
+}
+
+priv fn looks_json(headers: http.ClientHeaders, text: str) -> bool {
+    if (headers.get("Content-Type") ?? "").lower().contains("json") { return true }
+    let i: u64 = 0
+    while i < text.len() && (text.byte(i) == ' ' || text.byte(i) == '\n' || text.byte(i) == '\r') { i += 1 }
+    i < text.len() && (text.byte(i) == '{' || text.byte(i) == '[')
+}
+
+/// Sends one request and prepares the result for the viewer. It follows redirects itself, because
+/// each stop on the way can set cookies, and must only get its own.
+pub fn perform(move job: Job) -> Reply needs { http.Client, std.sys.Clock } {
+    let start = std.perf.now_ns()
+    let now = std.time.wall_ns() / 1_000_000_000
+    let reply = Reply { method: job.method.clone(), url: job.req.url.clone() }
+    let jar = job.cookies.clone()
+    // A Cookie header that the user wrote replaces the stored cookies.
+    let own = job.req.headers.contains("Cookie")
+    let at = (move job.req).with_max_response_bytes(MAX_REPLY)
+    let hops: u64 = 0
+    loop {
+        reply.url = at.url.clone()
+        if !own {
+            at.headers.remove("Cookie")
+            let line = cookies_for(jar, at.url, now)
+            if !line.is_empty() { let _ = try at.headers.set("Cookie", line) }
+        }
+        let got = try http.Client.execute(at)
+        reply.ms = (std.perf.now_ns() - start) / 1_000_000
+        match got {
+            .Err(e) => { reply.error = explain(e); return reply }
+            .Ok(r) => {
+                let set = r.headers.get_all("Set-Cookie")
+                if !set.is_empty() {
+                    let given = Given { url: at.url.clone(), headers: move set }
+                    take_cookies(mut jar, given, now)
+                    reply.cookies.push(move given)
+                }
+                let to = r.headers.get("Location") ?? ""
+                if !http.is_redirect(r.status) || to.is_empty() { reply.fill(r); return reply }
+                hops += 1
+                if hops > MAX_HOPS { reply.error = "The server redirected more than $MAX_HOPS times."; return reply }
+                let .Ok(u) = (try http.parse_url(at.url)) else { reply.fill(r); return reply }
+                match try http.redirect_next_request(r.status, u.scheme, u.host, u.port, to, move at) {
+                    .Err(e) => { reply.error = explain(e); return reply }
+                    .Ok(next) => {
+                        let .Some(one) = move next else { reply.fill(r); return reply }
+                        at = move one
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn Reply.fill(mut reply: Reply, r: http.ClientResponse) {
+    reply.status = r.status.to_u64()
+    reply.size = r.body.len()
+    for h in r.headers.entries() { reply.headers.push(Pair { name: h.name.clone(), value: std.text.from_utf8_lossy(h.value) }) }
+    match try std.text.from_utf8_slice(r.body) {
+        .Err(_) => reply.note = "This is binary data, so it is not shown."
+        .Ok(text) => {
+            reply.json = looks_json(r.headers, text)
+            reply.text = if reply.json { std.json.format_pretty(text) ?? text.clone() } else { text.clone() }
+            if reply.text.len() > MAX_SHOWN { reply.note = "Showing the first 2 MB. Copy takes everything." }
+        }
+    }
+}
+
+/// The part of a reply that the viewer shows.
+pub fn Reply.shown(r: Reply) -> str { shorten(r.text) }
+
+pub fn shorten(text: str) -> str {
+    if text.len() <= MAX_SHOWN { return text.clone() }
+    text[..text.floor_char_boundary(MAX_SHOWN)].clone()
+}
+
+/// Takes jobs until the channel closes.
+pub fn work(jobs: std.sync.Channel<Job>, done: std.sync.Channel<Done>) needs { http.Client, std.sys.Clock } {
+    loop {
+        let job = jobs.recv() catch { _ => return }
+        let id = job.job
+        let request = job.request
+        let reply = perform(move job)
+        let _ = done.try_send(Done { job: id, request, reply: move reply })
+    }
+}

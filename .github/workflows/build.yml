@@ -1,0 +1,126 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+env:
+  BLOOD_VERSION: 0.0.23
+  # The commit of that version, for its install script.
+  BLOOD_COMMIT: f3fc22cb0beab5bef698feaf274a7d472deb61af
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - name: Install packages
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -yqq --no-install-recommends clang-19 lld-19 unzip \
+            libwayland-dev libxcb1-dev libxcb-randr0-dev libxkbcommon-dev libfreetype-dev \
+            libharfbuzz-dev libfontconfig-dev libdbus-1-dev \
+            xvfb xdotool imagemagick mesa-vulkan-drivers fonts-dejavu-core
+          mkdir -p "$RUNNER_TEMP/llvm"
+          for t in clang clang++ ld.lld; do ln -s "/usr/lib/llvm-19/bin/$t" "$RUNNER_TEMP/llvm/$t"; done
+          echo "$RUNNER_TEMP/llvm" >> "$GITHUB_PATH"
+      - name: Install Blood
+        run: |
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/install.sh" "https://raw.githubusercontent.com/anomalyco/blood/$BLOOD_COMMIT/tools/install/install.sh"
+          sh "$RUNNER_TEMP/install.sh" --version "$BLOOD_VERSION"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Get wgpu-native
+        run: |
+          sh tools/get-wgpu.sh "$RUNNER_TEMP/wgpu"
+          echo "BLOOD_CC=$RUNNER_TEMP/wgpu/wgpu-cc" >> "$GITHUB_ENV"
+      - run: blood check --all-errors
+      - run: blood test --all-errors
+      - run: blood build -o vein
+      - name: Show what the program needs
+        run: ldd vein && ls -la vein
+      - name: Start it
+        run: xvfb-run -a -s "-screen 0 1280x800x24" sh tools/try-linux.sh
+      - run: sh tools/package-linux.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: { name: vein-linux-x86_64, path: dist/vein-linux-x86_64.tar.gz, if-no-files-found: error }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with: { name: pictures-linux, path: shots }
+
+  macos:
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - name: Install Blood
+        run: |
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/install.sh" "https://raw.githubusercontent.com/anomalyco/blood/$BLOOD_COMMIT/tools/install/install.sh"
+          sh "$RUNNER_TEMP/install.sh" --version "$BLOOD_VERSION"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - run: blood check --all-errors
+      - run: blood test --all-errors
+      - run: blood build -o vein
+      - name: Show what the program needs
+        run: otool -L vein && ls -la vein
+      - run: sh tools/package-mac.sh
+      - name: Start it
+        run: sh tools/try-mac.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: { name: vein-macos-arm64, path: dist/vein-macos-arm64.zip, if-no-files-found: error }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with: { name: pictures-mac, path: shots }
+
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 45
+    defaults:
+      run: { shell: pwsh }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - name: Install Blood
+        run: |
+          curl.exe -fsSL --retry 3 -o "$env:RUNNER_TEMP/install.ps1" "https://raw.githubusercontent.com/anomalyco/blood/$env:BLOOD_COMMIT/tools/install/install.ps1"
+          & "$env:RUNNER_TEMP/install.ps1" -Version $env:BLOOD_VERSION -NoPathUpdate
+          "$env:LOCALAPPDATA\Programs\Blood\bin" >> $env:GITHUB_PATH
+      - run: blood check --all-errors
+      - run: blood test --all-errors
+      - run: blood build -o vein.exe
+      - run: ./tools/set-icon.ps1
+      - name: Package
+        run: |
+          New-Item -ItemType Directory dist | Out-Null
+          Compress-Archive vein.exe, LICENSE dist/vein-windows-x86_64.zip
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: { name: vein-windows-x86_64, path: dist/vein-windows-x86_64.zip, if-no-files-found: error }
+
+  # A tag such as v0.2.0 makes a draft release with the three files.
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [linux, macos, windows]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: { pattern: vein-*, path: dist, merge-multiple: true }
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd dist
+          sha256sum vein-* > SHA256SUMS.txt
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft --title "Vein $GITHUB_REF_NAME" --generate-notes vein-* SHA256SUMS.txt

@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Vein
+Comment=A small REST client
+Exec=vein
+Icon=vein
+Terminal=false
+Categories=Development;Network;
+StartupWMClass=Vein

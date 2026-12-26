@@ -1,0 +1,263 @@
+/// Draws the whole window without a screen and works it through its real controls.
+namespace vein.view_tests
+
+priv fn on(mut s: vein.State, move m: vein.Msg, move cmds: ui.Cmds<vein.Msg>) -> ui.Cmds<vein.Msg> {
+    vein.update(mut s, move m, 1)
+    cmds
+}
+
+priv fn step(mut w: ui.Scene<vein.Msg>, s: vein.State) {
+    w.invalidate()
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, vein.draw)
+}
+
+priv fn press(mut w: ui.Scene<vein.Msg>, mut s: vein.State, id: ui.Id) {
+    w.input_with(mut s, .Activate { id }, vein.draw, on)
+    step(mut w, s)
+}
+
+priv fn chord(mut w: ui.Scene<vein.Msg>, mut s: vein.State, key: ui.KeyIn, mods: ui.Mods) {
+    w.input_with(mut s, .Key { key, mods }, vein.draw, on)
+    step(mut w, s)
+}
+
+priv fn open(s: vein.State) -> ui.Scene<vein.Msg> {
+    let w = ui.Scene.open<vein.Msg>(vein.VIEW_CAPACITY, s.w, s.h)
+    step(mut w, s)
+    w
+}
+
+priv fn starter() -> vein.State { vein.State.new(vein.Workspace.starter()) }
+priv fn main() -> ui.Id { ui.key("root").child("app").child("main") }
+priv fn panel(name: str) -> ui.Id { ui.key("root").child(name).child("center").child("middle").child("panel") }
+
+/// Whether `id` is drawn, and inside the window.
+priv fn inside(w: ui.Scene<vein.Msg>, s: vein.State, id: ui.Id) -> bool {
+    let .Some(r) = w.rect_of(id) else { return false }
+    r.x >= 0.0 && r.y >= 0.0 && r.x + r.w <= s.w + 0.5 && r.y + r.h <= s.h + 0.5
+}
+
+test "every tab, menu and dialog draws, and focus targets exist" {
+    let s = starter()
+    let w = open(s)
+    assert w.rect_of(vein.url_id()) is .Some(_)
+    let request = main().child("panes").child("request")
+    for i in 0..5u64 {
+        press(mut w, mut s, request.child("tabs").child("items").index(i).child("tab"))
+        assert s.tab == i
+    }
+    for name in ["vars", "cookies", "move"] {
+        press(mut w, mut s, main().child("top").child(name))
+        assert !(s.dialog is .None)
+        vein.update(mut s, .Open(.None), 1)
+        step(mut w, s)
+    }
+    vein.update(mut s, .Send, 1)
+    s.finish(vein.Done { job: 1, request: s.current, reply: vein.Reply { status: 200, text: "a", headers: [vein.Pair { name: "A", value: "b" }] } })
+    step(mut w, s)
+    assert w.rect_of(vein.search_id()) is .Some(_)
+    let reply = main().child("panes").child("reply")
+    for i in 0..3u64 {
+        press(mut w, mut s, reply.child("tabs").child("items").index(i).child("tab"))
+        assert s.reply_tab == i
+    }
+}
+
+test "every dialog fits in the smallest window, with all its rows" {
+    let s = starter()
+    vein.update(mut s, .Resized { w: 1080.0, h: 560.0, focused: true }, 1)
+    s.saved = [vein.Saved { env: "Demo", name: "token", value: "x" }]
+    vein.update(mut s, .Auth { folder: 1, edit: .Kind(4) }, 1)
+    for i in 0..30u64 { vein.update(mut s, .Row { table: .Vars, at: i + 1, cell: .Name("v$i") }, 1) }
+    let w = open(s)
+    let kinds: [(vein.Dialog, str); 5] = [(.Variables, "variables"), (.Folder(1), "folder"), (.Move(2), "move"), (.Cookies, "cookies"), (.Import, "import")]
+    for k in kinds {
+        vein.update(mut s, .Open(k.0), 1)
+        step(mut w, s)
+        assert inside(w, s, panel(k.1))
+        assert inside(w, s, panel(k.1).child("end").child("done"))
+        chord(mut w, mut s, .Escape, ui.Mods {})
+        assert s.dialog is .None
+    }
+}
+
+test "the bars fit in the smallest window" {
+    let s = starter()
+    vein.update(mut s, .Resized { w: 1080.0, h: 560.0, focused: true }, 1)
+    vein.update(mut s, .Send, 1)
+    s.finish(vein.Done { job: 1, request: s.current, reply: vein.Reply { status: 503, ms: 12_345, size: 5_000_000, text: "a" } })
+    vein.update(mut s, .Delete, 1)
+    let w = open(s)
+    assert inside(w, s, main().child("top").child("cookies"))
+    assert inside(w, s, main().child("panes").child("reply").child("bar").child("copy"))
+    assert inside(w, s, main().child("panes").child("request").child("bar").child("send"))
+}
+
+test "a message is in the window and does not block the buttons" {
+    let s = starter()
+    s.note = "Saved token"
+    let w = open(s)
+    assert inside(w, s, main().child("told").child("text"))
+    press(mut w, mut s, main().child("panes").child("request").child("bar").child("send"))
+    assert s.flights.len() == 1 && s.note.is_empty()
+}
+
+test "Send queues one job, and the button turns into Cancel" {
+    let s = starter()
+    let w = open(s)
+    let bar = main().child("panes").child("request").child("bar")
+    press(mut w, mut s, bar.child("send"))
+    assert s.flights.len() == 1 && s.fx.len() == 1
+    assert w.rect_of(bar.child("send")) is .None
+    press(mut w, mut s, bar.child("cancel"))
+    assert s.flights.is_empty()
+}
+
+test "shortcuts work" {
+    let s = starter()
+    let w = open(s)
+    let cmd = ui.Mods { cmd: true }
+    chord(mut w, mut s, .Enter, cmd)
+    assert s.flights.len() == 1
+    chord(mut w, mut s, .Char { ch: 'n' }, cmd)
+    assert s.ws.requests.len() == 4
+    chord(mut w, mut s, .Char { ch: 'd' }, cmd)
+    assert s.ws.requests.len() == 5
+    let last = s.side_rows().len() - 1
+    chord(mut w, mut s, .Up, ui.Mods { opt: true })
+    assert s.side_rows()[last - 1].id == s.current
+    chord(mut w, mut s, .Char { ch: 'i' }, cmd)
+    assert s.dialog is .Import
+    chord(mut w, mut s, .Escape, ui.Mods {})
+    assert s.dialog is .None
+}
+
+test "a curl command imports when pasted, and waits for Send when typed" {
+    let s = starter()
+    let line = "curl https://example.com/a"
+    vein.update(mut s, .Url(""), 1)
+    for i in 1..=line.len() { vein.update(mut s, .Url(line[..i].clone()), 1) }
+    let .Some(typed) = s.request() else { assert false; return }
+    assert typed.url == line
+    vein.update(mut s, .Send, 1)
+    let .Some(sent) = s.request() else { assert false; return }
+    assert sent.url == "https://example.com/a" && s.flights.is_empty()
+    vein.update(mut s, .Url("curl https://example.com/b"), 1)
+    let .Some(pasted) = s.request() else { assert false; return }
+    assert pasted.url == "https://example.com/b"
+}
+
+test "a workspace with thousands of requests draws only the rows in view" {
+    let s = starter()
+    for i in 0..3000u64 { let _ = s.ws.add(1, vein.Request { id: 0, name: "Request $i" }) }
+    let w = open(s)
+    let rows = ui.key("root").child("app").child("side").child("list").child("rows")
+    assert w.rect_of(rows.child("req").index(2)) is .Some(_)
+    assert w.rect_of(rows.child("req").index(2000)) is .None
+    vein.update(mut s, .Select(2000), 1)
+    vein.update(mut s, .Shift(false), 1)
+    step(mut w, s)
+    assert inside(w, s, rows.child("req").index(2000))
+}
+
+test "a tall window full of matches still draws" {
+    let s = starter()
+    vein.update(mut s, .Resized { w: 3840.0, h: 2160.0, focused: true }, 1)
+    let text: str = ""
+    for i in 0..400u64 { text.push("{\"a\": [1, 2, 3, 4, 5, 6, 7, 8, 9], \"b\": \"a a a a a a a a\"}, ") }
+    vein.update(mut s, .Send, 1)
+    s.finish(vein.Done { job: 1, request: s.current, reply: vein.Reply { status: 200, json: true, text } })
+    vein.update(mut s, .Search("a"), 1)
+    let w = open(s)
+    assert s.reply.hits.len() > 3000
+    assert inside(w, s, main().child("panes").child("reply"))
+}
+
+priv fn rect(w: ui.Scene<vein.Msg>, id: ui.Id) -> ui.Rect { w.rect_of(id) ?? ui.Rect.new(-1.0, -1.0, 0.0, 0.0) }
+
+test "opening a menu moves nothing, and the menu is inside the window" {
+    let s = starter()
+    vein.update(mut s, .Resized { w: 1080.0, h: 560.0, focused: true }, 1)
+    for i in 0..40u64 { s.ws.environments.push(vein.Environment { name: "Environment number $i" }) }
+    let env = main().child("top").child("env")
+    let method = main().child("panes").child("request").child("bar").child("method")
+    let near = [env.child("trigger"), method.child("trigger"), main().child("top").child("vars"), main().child("panes").child("reply"), vein.url_id()]
+    for menu in [vein.Menu.Environment, vein.Menu.Method] {
+        s.menu = .None
+        let w = open(s)
+        let before: Vec<ui.Rect> = []
+        for id in near { before.push(rect(w, id)) }
+        s.menu = menu
+        step(mut w, s)
+        for i in 0..near.len() {
+            let now = rect(w, near[i])
+            assert now.w > 0.0 && now.x == before[i].x && now.y == before[i].y && now.h == before[i].h
+        }
+        let list = (if menu is .Method { method } else { env }).child("menu")
+        assert inside(w, s, list)
+        let r = rect(w, list)
+        let t = rect(w, (if menu is .Method { method } else { env }).child("trigger"))
+        assert r.y >= t.y + t.h && r.h > 100.0
+    }
+}
+
+test "a menu picks an item, and a press elsewhere closes it" {
+    let s = starter()
+    let w = open(s)
+    let env = main().child("top").child("env")
+    press(mut w, mut s, env.child("trigger").child("action"))
+    assert s.menu is .Environment
+    press(mut w, mut s, env.child("menu").child("list").index(0).child("item"))
+    assert s.menu is .None && s.ws.active_env == 0
+    press(mut w, mut s, env.child("trigger").child("action"))
+    press(mut w, mut s, ui.key("root").child("away"))
+    assert s.menu is .None
+    press(mut w, mut s, env.child("trigger").child("action"))
+    chord(mut w, mut s, .Escape, ui.Mods {})
+    assert s.menu is .None
+}
+
+test "no control leaves its pane in the smallest window, in any tab" {
+    let s = starter()
+    vein.update(mut s, .Resized { w: 1080.0, h: 560.0, focused: true }, 1)
+    for i in 0..24u64 {
+        vein.update(mut s, .Row { table: .Params, at: i, cell: .Name("p$i") }, 1)
+        vein.update(mut s, .Row { table: .Headers, at: i, cell: .Name("h$i") }, 1)
+        vein.update(mut s, .Row { table: .Saves, at: i, cell: .Name("s$i") }, 1)
+    }
+    let w = open(s)
+    for side in ["request", "reply"] {
+        let pane = main().child("panes").child(side)
+        let r = rect(w, pane)
+        let t = rect(w, pane.child("tabs").child("items"))
+        assert t.w > 0.0 && t.x + t.w <= r.x + r.w + 0.5
+    }
+    assert inside(w, s, main().child("told").child("text"))
+}
+
+test "a secret shows only when the user asks, and stays open while they type" {
+    let s = starter()
+    s.ws.environments = [vein.Environment { name: "Demo", vars: [
+        vein.Pair { name: "key", value: "s3cret", secret: true }, vein.Pair { name: "site", value: "plain" }] }]
+    s.ws.active_env = 1
+    vein.update(mut s, .Open(.Variables), 1)
+    let w = open(s)
+    let value = panel("variables").child("table").index(0).child("value")
+    assert !s.reveal && w.rect_of(value) is .Some(_)
+    vein.update(mut s, .Row { table: .Vars, at: 1, cell: .Value("other") }, 1)
+    assert !s.reveal
+    press(mut w, mut s, value)
+    assert s.reveal
+    vein.update(mut s, .Open(.None), 1)
+    assert !s.reveal
+    vein.update(mut s, .Open(.Variables), 1)
+    vein.update(mut s, .Row { table: .Vars, at: 0, cell: .Value("n") }, 1)
+    assert s.reveal && s.ws.environments[0].vars[0].value == "n"
+}
+
+test "a long path keeps its end" {
+    assert vein.tail("A / B") == "A / B"
+    let long = "A collection with a name that is really very long indeed / Übersicht / Last"
+    assert vein.tail(long).starts_with("…") && vein.tail(long).ends_with("/ Last")
+}

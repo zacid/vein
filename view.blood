@@ -1,0 +1,465 @@
+/// Draws the window: requests on the left, the open request in the middle, its response on the right.
+namespace vein
+
+pub struct Palette {
+    pub t: ui.Theme
+    pub kit: ui.tokens.Theme
+    pub light: bool
+    pub key: ui.Color
+    pub string: ui.Color
+    pub number: ui.Color
+    pub word: ui.Color
+}
+
+pub fn rgb(n: u32) -> ui.Color { ui.Color.from_rgb(n, 1.0) }
+
+pub fn Palette.of(light: bool) -> Palette {
+    if light {
+        Palette {
+            t: ui.Theme.light(), kit: .Light, light
+            key: rgb(0x9f1239), string: rgb(0x15703a), number: rgb(0x1d4ed8), word: rgb(0x7c3aed)
+        }
+    } else {
+        Palette {
+            t: ui.Theme.dark(), kit: .Dark, light
+            key: rgb(0xfda4af), string: rgb(0x86efac), number: rgb(0x93c5fd), word: rgb(0xc4b5fd)
+        }
+    }
+}
+
+pub fn method_color(m: str, light: bool) -> ui.Color {
+    if m == "GET" { return if light { rgb(0x15803d) } else { rgb(0x4ade80) } }
+    if m == "POST" { return if light { rgb(0xb45309) } else { rgb(0xfbbf24) } }
+    if m == "PUT" { return if light { rgb(0x1d4ed8) } else { rgb(0x60a5fa) } }
+    if m == "PATCH" { return if light { rgb(0x7c3aed) } else { rgb(0xc4b5fd) } }
+    if m == "DELETE" { return if light { rgb(0xb91c1c) } else { rgb(0xf87171) } }
+    if light { rgb(0x52525b) } else { rgb(0xa1a1aa) }
+}
+
+priv fn status_color(code: u64, light: bool) -> ui.Color {
+    method_color(if code < 300 { "GET" } else if code < 400 { "PUT" } else if code < 500 { "POST" } else { "DELETE" }, light)
+}
+
+/// The usual name of a status code, or nothing for a rare one.
+pub fn reason(code: u64) -> str {
+    match code {
+        200 => "OK"
+        201 => "Created"
+        202 => "Accepted"
+        204 => "No Content"
+        206 => "Partial Content"
+        301 => "Moved Permanently"
+        302 => "Found"
+        303 => "See Other"
+        304 => "Not Modified"
+        307 => "Temporary Redirect"
+        308 => "Permanent Redirect"
+        400 => "Bad Request"
+        401 => "Unauthorized"
+        403 => "Forbidden"
+        404 => "Not Found"
+        405 => "Method Not Allowed"
+        409 => "Conflict"
+        410 => "Gone"
+        415 => "Unsupported Media Type"
+        422 => "Unprocessable Content"
+        429 => "Too Many Requests"
+        500 => "Internal Server Error"
+        502 => "Bad Gateway"
+        503 => "Service Unavailable"
+        504 => "Gateway Timeout"
+        _ => ""
+    }
+}
+
+pub fn size_text(n: u64) -> str {
+    if n < 1024 { return "$n B" }
+    if n < 1_048_576 { return "${n / 1024}.${n % 1024 * 10 / 1024} KB" }
+    "${n / 1_048_576}.${n % 1_048_576 * 10 / 1_048_576} MB"
+}
+
+pub fn time_text(ms: u64) -> str {
+    if ms < 1000 { "$ms ms" } else { "${ms / 1000}.${ms % 1000 / 100} s" }
+}
+
+pub fn field(mut v: ui.View<Msg>, key: str, hint: str, value: str, p: Palette, w: ui.Sizing, send: |move str| -> Msg) {
+    let id = v.scope_id().child(key)
+    let style = v.style(ui.Style {
+        pad: ui.Insets.xy(10.0, 7.0), radius: 6.0, focus_for: id, border_w: 1.0
+        bg: .Some(p.t.bg), border: .Some(p.t.border)
+        // The hint shows in an empty field, and must not look like a value.
+        color: .Some(if value.is_empty() { p.t.subtle } else { p.t.text })
+    })
+    v.field(key, hint, value, ui.FieldSpec { w, h: .Fixed(32.0), style }, send)
+}
+
+/// A field for a secret. A value in it shows as dots until the user asks for it. A bare variable
+/// such as `{{token}}` is no secret.
+pub fn secret_field(mut v: ui.View<Msg>, key: str, hint: str, value: str, reveal: bool, p: Palette, w: ui.Sizing, send: |move str| -> Msg) {
+    if reveal || value.is_empty() || (value.starts_with("{{") && value.ends_with("}}")) {
+        field(mut v, key, hint, value, p, w, send)
+        return
+    }
+    let id = v.scope_id().child(key)
+    let face = v.style(ui.Style {
+        font: ui.Font.sized(13.0, ui.FACE_REGULAR), pad: ui.Insets.xy(10.0, 7.0), radius: 6.0, focus_for: id, border_w: 1.0
+        bg: .Some(p.t.bg), hover_bg: .Some(p.t.surface), border: .Some(p.t.border), color: .Some(p.t.muted)
+    })
+    v.button_box(key, "••••••••  Show", w, .Fixed(32.0), face, .Reveal)
+}
+
+pub fn small(mut v: ui.View<Msg>, key: str, label: str, p: Palette, move msg: Msg) {
+    ui.kit.button(mut v, key, label, ui.kit.ButtonStyle { size: .Sm, kind: .Secondary }, p.kit, move msg)
+}
+
+pub fn note(mut v: ui.View<Msg>, key: str, text: str, p: Palette) {
+    let ink = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(p.t.muted) })
+    v.text(key, text, ink)
+}
+
+/// How many parts one frame can have. A full screen of JSON with many matches needs a lot.
+pub const VIEW_CAPACITY: u64 = 32_768
+
+/// The box that turns a row on or off.
+priv fn tick(mut v: ui.View<Msg>, on: bool, p: Palette, move msg: Msg) {
+    let id = v.scope_id().child("on")
+    let style = v.style(ui.Style {
+        font: ui.Font.aligned(12.0, ui.FACE_BOLD, .Center), radius: 5.0, border_w: 1.0, pad: ui.Insets.xy(0.0, 1.0)
+        bg: .Some(if on { p.t.accent } else { p.t.bg }), border: .Some(if on { p.t.accent } else { p.t.subtle })
+        color: .Some(rgb(0xffffff)), focus_for: id
+    })
+    v.button_box("on", if on { "✓" } else { " " }, .Fixed(20.0), .Fixed(20.0), style, move msg)
+    v.describe(if on { ui.CHECKED } else { 0 }, "Use this row")
+}
+
+/// A table of names and values. The empty row at the end is for the next one.
+pub fn pairs(mut v: ui.View<Msg>, rows: Vec<Pair>, table: Table, reveal: bool, p: Palette, h: f32) {
+    let vars = table is .Vars || table is .FolderVars
+    let first: str = if table is .Saves { "Variable" } else { "Name" }
+    let second: str = if table is .Saves { "$$.data.token or header:Name" } else { "Value" }
+    // The ring around a field with focus needs some room at the edges.
+    let edge = v.style(ui.Style { pad: ui.Insets { left: 0.0, top: 3.0, right: 0.0, bottom: 3.0 } })
+    v.scroll("table", ui.Box { h: .Fixed(h), gap: 6.0, style: edge }) { mut v =>
+        let blank = v.style(ui.Style { radius: 5.0, border_w: 1.0, border: .Some(p.t.border), bg: .Some(ui.Color.clear()) })
+        for i in 0..=rows.len() {
+            let real = i < rows.len()
+            v.row_ix(i, ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                if real {
+                    tick(mut v, rows[i].on, p, .Row { table, at: i, cell: .Toggle })
+                } else { v.rect("on", ui.Box { w: .Fixed(20.0), h: .Fixed(20.0), style: blank }) }
+                field(mut v, "name", first, if real { rows[i].name.clone() } else { "" }, p, .Fill) { move t =>
+                    .Row { table, at: i, cell: .Name(t) }
+                }
+                let open = reveal || !vars || !real || !rows[i].secret
+                secret_field(mut v, "value", second, if real { rows[i].value.clone() } else { "" }, open, p, .Fill) { move t =>
+                    .Row { table, at: i, cell: .Value(t) }
+                }
+                if vars {
+                    v.row("kind", ui.Box { w: .Fixed(62.0) }) { mut v =>
+                        if real { small(mut v, "secret", if rows[i].secret { "Secret" } else { "Shared" }, p, .Row { table, at: i, cell: .Secret }) }
+                    }
+                }
+                if real {
+                    ui.kit.icon_button(mut v, "drop", "Remove row", "trash", .Sm, .Ghost, p.kit, .Row { table, at: i, cell: .Remove })
+                } else { v.spacer("drop", .Fixed(26.0), .Fixed(26.0)) }
+            }
+        }
+    }
+}
+
+priv fn top_bar(mut v: ui.View<Msg>, s: State, r: Request, p: Palette) {
+    v.row("top", ui.Box { h: .Fixed(HEAD), gap: 8.0, align: .Center }) { mut v =>
+        if r.id != 0 {
+            field(mut v, "name", "Request name", r.name, p, .Fixed(190.0)) { move t => .RenameRequest(t) }
+            small(mut v, "move", "Move", p, .Open(.Move(r.id)))
+            small(mut v, "copy", "Duplicate", p, .Duplicate)
+            let sure = s.confirm && s.dialog is .None
+            let kind: ui.kit.ButtonKind = if sure { .Danger } else { .Secondary }
+            ui.kit.button(mut v, "delete", if sure { "Really delete?" } else { "Delete" },
+                ui.kit.ButtonStyle { size: .Sm, kind }, p.kit, .Delete)
+        }
+        v.space()
+        let names: Vec<str> = ["No environment"]
+        for e in s.ws.environments { names.push(e.name.clone()) }
+        picker(mut v, "env", names, s.ws.active_env, s.menu is .Environment, 150.0, 260.0, p, .Environment) { i => .PickEnvironment(i) }
+        small(mut v, "vars", "Variables", p, .Open(.Variables))
+        small(mut v, "cookies", "Cookies", p, .Open(.Cookies))
+    }
+}
+
+/// A tab label with the number of rows in use.
+priv fn counted(name: str, rows: Vec<Pair>) -> str {
+    let n: u64 = 0
+    for p in rows { if p.on && !p.name.is_empty() { n += 1 } }
+    if n == 0 { name.clone() } else { "$name ($n)" }
+}
+
+priv fn request_pane(mut v: ui.View<Msg>, s: State, r: Request, p: Palette) {
+    let w = s.pane_w()
+    v.col("request", ui.Box { w: .Fixed(w), h: .Fill, gap: 10.0 }) { mut v =>
+        v.row("bar", ui.Box { h: .Fixed(34.0), gap: 6.0, align: .Center }) { mut v =>
+            // An imported request can have a method that is not in the menu.
+            let methods: Vec<str> = []
+            for m in METHODS { methods.push(m.clone()) }
+            if !methods.contains(r.method) { methods.push(r.method.clone()) }
+            let at: u64 = 0
+            for i in 0..methods.len() { if methods[i] == r.method { at = i } }
+            picker(mut v, "method", methods, at, s.menu is .Method, 106.0, 130.0, p, .Method) { i => .PickMethod(i) }
+            field(mut v, "url", "Enter a URL, or paste a curl command", r.url, p, .Fill) { move t => .Url(t) }
+            v.on_key(.Enter, ui.Mods {}, .Send)
+            if s.flight() is .Some(_) {
+                ui.kit.button(mut v, "cancel", "Cancel", ui.kit.ButtonStyle { kind: .Secondary }, p.kit, .Cancel)
+            } else {
+                ui.kit.button(mut v, "send", "Send", ui.kit.ButtonStyle { kind: .Primary }, p.kit, .Send)
+            }
+        }
+        let labels: Vec<str> = [counted("Params", r.params), counted("Headers", r.headers), "Auth", "Body", counted("Extract", r.saves)]
+        ui.kit.tabs(mut v, "tabs", labels, s.tab, .Underline, p.kit) { i => .Tab(i) }
+        v.col_ix(s.tab, ui.Box { h: .Fixed(s.content_h()), gap: 10.0 }) { mut v =>
+            if s.tab == 0 { pairs(mut v, r.params, .Params, s.reveal, p, s.content_h()) }
+            if s.tab == 1 { pairs(mut v, r.headers, .Headers, s.reveal, p, s.content_h()) }
+            if s.tab == 2 { auth_form(mut v, s, 0, r.folder, r.auth, w, p) }
+            if s.tab == 3 { body_tab(mut v, s, r, p) }
+            if s.tab == 4 {
+                note(mut v, "how", "Saves values of a good response, for use as {{variable}}.", p)
+                pairs(mut v, r.saves, .Saves, s.reveal, p, s.content_h() - 26.0)
+            }
+        }
+    }
+}
+
+/// The auth of folder `id`, or of the open request for `0`. `up` is the folder around it.
+pub fn auth_form(mut v: ui.View<Msg>, s: State, id: u64, up: u64, a: Auth, w: f32, p: Palette) {
+    let at: u64 = match a.kind { .Inherit => 0, .None => 1, .Bearer => 2, .Basic => 3, .ApiKey => 4 }
+    ui.kit.segments(mut v, "kind", ["Inherit", "None", "Bearer", "Basic", "API key"], at, std.num.min(w, 390.0), p.kit) { i =>
+        .Auth { folder: id, edit: .Kind(i) }
+    }
+    match a.kind {
+        .Inherit => {
+            let from = s.ws.auth_source(up)
+            note(mut v, "why", if from.is_empty() { "No folder around this sets auth, so nothing is sent." } else { "Uses the auth of \"$from\"." }, p)
+        }
+        .None => note(mut v, "why", "Sends no credentials.", p)
+        .Bearer => secret_field(mut v, "token", "Token, or a variable such as {{token}}", a.token, s.reveal, p, .Fill) { move t =>
+            .Auth { folder: id, edit: .Token(t) }
+        }
+        .Basic => v.row("basic", ui.Box { gap: 6.0 }) { mut v =>
+            field(mut v, "user", "User name", a.user, p, .Fill) { move t => .Auth { folder: id, edit: .User(t) } }
+            secret_field(mut v, "password", "Password", a.password, s.reveal, p, .Fill) { move t => .Auth { folder: id, edit: .Password(t) } }
+        }
+        .ApiKey => {
+            v.row("key", ui.Box { gap: 6.0 }) { mut v =>
+                field(mut v, "name", "Name, such as X-API-Key", a.key_name, p, .Fill) { move t => .Auth { folder: id, edit: .KeyName(t) } }
+                secret_field(mut v, "token", "Value", a.token, s.reveal, p, .Fill) { move t => .Auth { folder: id, edit: .Token(t) } }
+            }
+            ui.kit.segments(mut v, "place", ["In a header", "In the URL"], if a.in_query { 1 } else { 0 }, 200.0, p.kit) { i =>
+                .Auth { folder: id, edit: .InQuery(i == 1) }
+            }
+        }
+    }
+    if at > 1 { note(mut v, "safe", "Vein keeps tokens and passwords out of the workspace files.", p) }
+}
+
+priv fn body_tab(mut v: ui.View<Msg>, s: State, r: Request, p: Palette) {
+    let at: u64 = match r.body_kind { .None => 0, .Json => 1, .Text => 2, .Form => 3 }
+    v.row("kinds", ui.Box { h: .Fixed(32.0), align: .Center }) { mut v =>
+        ui.kit.segments(mut v, "kind", ["None", "JSON", "Text", "Form"], at, 270.0, p.kit) { i => .PickBody(i) }
+        v.space()
+        if r.body_kind is .Json { small(mut v, "tidy", "Format", p, .Tidy) }
+    }
+    match r.body_kind {
+        .None => note(mut v, "why", "This request sends no body.", p)
+        .Form => pairs(mut v, r.form, .Form, s.reveal, p, s.body_h())
+        .Json => draw_area(mut v, "json", "Write JSON here", s.body, .Body, s.body_h(), p)
+        .Text => draw_area(mut v, "plain", "Write text here", s.body, .Body, s.body_h(), p)
+    }
+}
+
+priv fn reply_bar(mut v: ui.View<Msg>, s: State, p: Palette) {
+    let title = v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD), color: .Some(p.t.muted) })
+    v.row("bar", ui.Box { h: .Fixed(34.0), gap: 10.0, align: .Center }) { mut v =>
+        if s.flight() is .Some(f) {
+            // Whole tenths of a second, so the line stays calm.
+            let waited = if s.now_ns > f.start_ns { (s.now_ns - f.start_ns) / 100_000_000 * 100 } else { 0 }
+            v.text("state", "Sending… ${time_text(waited)}", title)
+        } else if s.shown_reply() is .Some(r) {
+            if r.error.is_empty() {
+                let c = status_color(r.status, p.light)
+                let chip = v.style(ui.Style {
+                    font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD), color: .Some(c), bg: .Some(c.with_alpha(0.15))
+                    radius: 6.0, pad: ui.Insets.xy(9.0, 5.0)
+                })
+                v.text("status", "${r.status} ${reason(r.status)}".trim(), chip)
+                note(mut v, "time", time_text(r.ms), p)
+                note(mut v, "size", size_text(r.size), p)
+            } else {
+                let bad = v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD), color: .Some(status_color(500, p.light)) })
+                v.text("state", "No response", bad)
+            }
+        } else { v.text("state", "Response", title) }
+        v.space()
+        small(mut v, "curl", "Copy curl", p, .CopyCurl)
+        if s.shown_reply() is .Some(_) { small(mut v, "copy", "Copy", p, .CopyReply) }
+    }
+}
+
+/// What the pane shows before the first response.
+priv fn no_reply(mut v: ui.View<Msg>, s: State, p: Palette) {
+    let head = v.style(ui.Style { font: ui.Font.aligned(15.0, ui.FACE_SEMIBOLD, .Center), color: .Some(p.t.muted) })
+    let line = v.style(ui.Style { font: ui.Font.aligned(12.5, ui.FACE_REGULAR, .Center), color: .Some(p.t.subtle) })
+    let waits = s.flight() is .Some(_)
+    v.col("empty", ui.Box { h: .Fixed(s.content_h() * 0.8), gap: 8.0 }) { mut v =>
+        v.spacer("above", .Fill, .Fill)
+        v.text_box("head", if waits { "Waiting for the server" } else { "No response yet" }, .Fill, .Fixed(22.0), head)
+        v.text_box("send", if waits { "Cancel stops the request" } else { "Ctrl+Enter sends the request" }, .Fill, .Fixed(18.0), line)
+        if !waits { v.text_box("curl", "Paste a curl command in the URL field to import it", .Fill, .Fixed(18.0), line) }
+        v.spacer("below", .Fill, .Fill)
+    }
+}
+
+priv fn reply_pane(mut v: ui.View<Msg>, s: State, p: Palette) {
+    v.col("reply", ui.Box { w: .Fixed(s.pane_w()), h: .Fill, gap: 10.0 }) { mut v =>
+        reply_bar(mut v, s, p)
+        let count: u64 = if s.shown_reply() is .Some(r) { r.headers.len() } else { 0 }
+        let sent = s.history.of(s.current)
+        let labels: Vec<str> = [
+            "Body", if count == 0 { "Headers" } else { "Headers ($count)" }
+            if sent.is_empty() { "History" } else { "History (${sent.len()})" }
+        ]
+        ui.kit.tabs(mut v, "tabs", labels, s.reply_tab, .Underline, p.kit) { i => .ReplyTab(i) }
+        v.col_ix(s.reply_tab, ui.Box { h: .Fixed(s.content_h()), gap: 8.0 }) { mut v =>
+            if s.reply_tab == 2 { past_list(mut v, s, sent, p) } else if s.shown_reply() is .Some(r) {
+                if s.reply_tab == 0 {
+                    find_bar(mut v, s, p)
+                    let why = s.reply_note()
+                    if !why.is_empty() { note(mut v, "why", why, p) }
+                    draw_area(mut v, "text", "", s.reply, .Reply, s.reply_h(), p)
+                } else { reply_headers(mut v, r.headers, p, s.content_h()) }
+            } else { no_reply(mut v, s, p) }
+        }
+    }
+}
+
+priv fn find_bar(mut v: ui.View<Msg>, s: State, p: Palette) {
+    let needle = s.search.trim()
+    v.row("find", ui.Box { h: .Fixed(34.0), gap: 6.0, align: .Center }) { mut v =>
+        field(mut v, "text", "Find text, or filter with $$.items[*].id", s.search, p, .Fill) { move t => .Search(t) }
+        v.on_key(.Enter, ui.Mods {}, .SearchNext(false))
+        v.on_key(.Enter, ui.Mods { shift: true }, .SearchNext(true))
+        if !needle.is_empty() && !needle.starts_with("$$") {
+            let n = s.reply.hits.len()
+            note(mut v, "count", if n == 0 { "0 found" } else { "${s.reply.hit + 1} of $n${if n == MAX_HITS { "+" } else { "" }}" }, p)
+            ui.kit.icon_button(mut v, "back", "Previous match", "chevron.up", .Sm, .Ghost, p.kit, .SearchNext(true))
+            ui.kit.icon_button(mut v, "next", "Next match", "chevron.down", .Sm, .Ghost, p.kit, .SearchNext(false))
+        }
+        // A reply from just now needs no date.
+        if s.past != 0 || s.reply_age() >= 60 { note(mut v, "age", ago(s.reply_age()), p) }
+        if s.past != 0 {
+            small(mut v, "latest", "Latest", p, .OpenPast(0))
+        }
+    }
+}
+
+/// The earlier sends of the open request.
+priv fn past_list(mut v: ui.View<Msg>, s: State, sent: Vec<u64>, p: Palette) {
+    if sent.is_empty() { note(mut v, "empty", "Vein keeps the last $PER_REQUEST responses of each request here.", p); return }
+    let now = s.wall_ns / 1_000_000_000
+    v.scroll("list", ui.Box { h: .Fixed(s.content_h() - 40.0), gap: 2.0 }) { mut v =>
+        for n in 0..sent.len() { past_row(mut v, s.history.items[sent[n]], s.past == s.history.items[sent[n]].id, now, p) }
+    }
+    v.row("end", ui.Box { h: .Fixed(30.0) }) { mut v =>
+        v.space()
+        small(mut v, "clear", "Clear history", p, .ClearHistory)
+    }
+}
+
+priv fn past_row(mut v: ui.View<Msg>, h: Past, here: bool, now: i64, p: Palette) {
+    let bg = if here { p.t.border } else { ui.Color.clear() }
+    let style = v.style(ui.Style { pad: ui.Insets.xy(8.0, 0.0), radius: 6.0, bg: .Some(bg), hover_bg: .Some(p.t.border.with_alpha(0.5)) })
+    let c = status_color(if h.error.is_empty() { h.status } else { 500 }, p.light)
+    let code = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_SEMIBOLD), color: .Some(c) })
+    let plain = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_REGULAR), color: .Some(p.t.text) })
+    v.row_at("past", h.id, ui.Box { h: .Fixed(30.0), gap: 8.0, align: .Center, style }) { mut v =>
+        v.on_click(.OpenPast(h.id))
+        v.text_box("code", if h.error.is_empty() { "${h.status}" } else { "Failed" }, .Fixed(42.0), .Fixed(17.0), code)
+        v.text_box("url", "${h.method} ${h.url}", .Fill, .Fixed(17.0), plain)
+        note(mut v, "ms", time_text(h.ms), p)
+        note(mut v, "ago", ago(now - h.at), p)
+    }
+}
+
+priv fn reply_headers(mut v: ui.View<Msg>, rows: Vec<Pair>, p: Palette, h: f32) {
+    let name = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_SEMIBOLD), color: .Some(p.t.muted) })
+    let value = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_REGULAR), color: .Some(p.t.text) })
+    v.scroll("headers", ui.Box { h: .Fixed(h), gap: 8.0 }) { mut v =>
+        for i in 0..rows.len() {
+            v.row_ix(i, ui.Box { gap: 10.0 }) { mut v =>
+                v.text_box("name", rows[i].name, .Fixed(170.0), .Hug, name)
+                v.text_box("value", rows[i].value, .Fill, .Hug, value)
+            }
+        }
+    }
+}
+
+/// The line below the panes: a short message, or else the address that Send will use.
+priv fn told(mut v: ui.View<Msg>, s: State, p: Palette) {
+    let text = s.note.clone()
+    let color = p.t.text
+    if text.is_empty() {
+        match s.preview() {
+            .Ok(url) => { text = url.clone(); color = p.t.subtle }
+            .Err(why) => { text = why.clone(); color = status_color(400, p.light) }
+        }
+    }
+    let ink = v.style(ui.Style { font: ui.Font.sized(12.0, if s.note.is_empty() { ui.FACE_REGULAR } else { ui.FACE_MEDIUM }), color: .Some(color) })
+    v.row("told", ui.Box { h: .Fixed(30.0) }) { mut v => v.text_box("text", text, .Fill, .Fixed(18.0), ink) }
+}
+
+pub fn draw(s: State, mut v: ui.View<Msg>) {
+    let p = Palette.of(s.ws.light)
+    let root = v.style(ui.Style { bg: .Some(p.t.bg), color: .Some(p.t.text) })
+    let main = v.style(ui.Style { pad: ui.Insets.xy(GAP, 0.0) })
+    let cmd = ui.Mods { cmd: true }
+    v.stack("root", ui.Box { h: .Fill, style: root }) { mut v =>
+        v.key(.Enter, cmd, .Send)
+        v.key(.Char { ch: 'n' }, cmd, .NewRequest(0))
+        v.key(.Char { ch: 'd' }, cmd, .Duplicate)
+        v.key(.Char { ch: 'l' }, cmd, .FocusUrl)
+        v.key(.Char { ch: 'f' }, cmd, .FocusSearch)
+        v.key(.Char { ch: 'i' }, cmd, .Open(.Import))
+        v.key(.Up, ui.Mods { opt: true }, .Shift(true))
+        v.key(.Down, ui.Mods { opt: true }, .Shift(false))
+        v.key(.Escape, ui.Mods {}, .Dismiss)
+        if !(s.menu is .None) {
+            // A click anywhere else closes the menu.
+            let clear = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.clear()) })
+            v.rect("away", ui.Box { h: .Fill, style: clear })
+            v.on_click(.Dismiss)
+            v.decorative()
+        }
+        v.row("app", ui.Box { h: .Fill }) { mut v =>
+            sidebar(mut v, s, p)
+            v.col("main", ui.Box { h: .Fill, style: main }) { mut v =>
+                let r = s.request() ?? Request { id: 0 }
+                top_bar(mut v, s, r, p)
+                if r.id == 0 {
+                    v.col("empty", ui.Box { h: .Fill }) { mut v => note(mut v, "none", "There is no request here. Press New request to start.", p) }
+                } else {
+                    v.row("panes", ui.Box { h: .Fill, gap: GAP }) { mut v =>
+                        request_pane(mut v, s, r, p)
+                        reply_pane(mut v, s, p)
+                    }
+                }
+                told(mut v, s, p)
+            }
+        }
+        dialogs(mut v, s, p)
+    }
+}
+
+priv fn panes() -> ui.Id { ui.key("root").child("app").child("main").child("panes") }
+
+/// The URL field, for moving keyboard focus there.
+pub fn url_id() -> ui.Id { panes().child("request").child("bar").child("url") }
+
+pub fn search_id() -> ui.Id { panes().child("reply").index(0).child("find").child("text") }

@@ -1,0 +1,141 @@
+/// Opens the window and does the work that `update` asks for.
+namespace vein
+
+extern service Icon {
+    fn set() -> i32 = "vein_set_icon"
+}
+
+/// The files behind the open workspace.
+priv struct Disk { store: Store, past: str = "", retry_ns: u64 = 0 }
+
+/// Saves what changed. A failed save is tried again, so nothing is lost while a disk is full.
+priv fn keep(mut d: Disk, mut s: State) needs { std.sys.Fs } {
+    if !s.dirty { return }
+    let now = std.perf.now_ns()
+    if now < d.retry_ns { return }
+    let x = s.extra()
+    match try d.store.save(mut s.ws, x) {
+        .Ok(told) => {
+            if !told.is_empty() { s.note = told.clone() }
+            s.dirty = false
+        }
+        .Err(e) => {
+            s.note = "Could not save ${e.path}. Vein tries again."
+            d.retry_ns = now + 5_000_000_000
+            return
+        }
+    }
+    if d.store.locked { return }
+    s.history.track(s.ws)
+    // History is only a help, so a failure here is not worth a message.
+    let _ = try save_history(d.store.dir, s.history, mut d.past)
+}
+
+priv fn random() -> u64 needs { std.sys.Random } {
+    // The clock is a poor stand-in, but a request ID made from it still works.
+    let .Ok(bytes) = (try std.sys.Random.bytes(8)) else { return std.perf.now_ns() }
+    let n: u64 = 0
+    for b in bytes { n = n << 8 | b.to_u64() }
+    n
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host, Icon, std.tasks.PoolTasks, http.DnsLookup, ui.WindowHost
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true })
+        http.Client.Decompress(MAX_REPLY)
+    } {
+        let dir = data_dir()
+        let (store, got) = open_store(dir)
+        let disk = Disk { store: move store }
+        let s = State.new(got.ws.clone())
+        s.note = got.why.clone()
+        s.saved = got.local.saved.clone()
+        s.cookies = got.local.cookies.clone()
+        s.history = load_history(dir)
+        s.history.link(s.ws)
+        let last = s.ws.id_at(got.local.current)
+        s.open(if last == 0 { s.current } else { last })
+        // As the user left it, but never smaller than the window can be.
+        if got.local.width > 0 { s.w = std.num.max(got.local.width.to_f32(), 1080.0); s.h = std.num.max(got.local.height.to_f32(), 560.0); s.fit() }
+        let size = ui.app.Size.new(s.w, s.h)
+        let jobs = std.sync.Channel.new<Job>(0)
+        defer std.sync.Channel.release(move jobs)
+        let done = std.sync.Channel.new<Done>(0)
+        defer std.sync.Channel.release(move done)
+        let opened = false
+        scope {
+            // Four workers, so up to four requests run at the same time.
+            let a = fork { work(jobs, done) }
+            let b = fork { work(jobs, done) }
+            let c = fork { work(jobs, done) }
+            let d = fork { work(jobs, done) }
+            let r = ui.app.Runner.open<ui.app.Main, Msg>()
+            defer r.close()
+            let going = true
+            while going {
+                let handle = r.window_handle(ui.app.MAIN)
+                going = r.next(mut s, { s, mut sh =>
+                    sh.window_with(ui.app.MAIN, "Vein", ui.app.WindowSpec {
+                        kind: .Standard { initial_size: size, min: .Some(ui.app.Size.new(1080.0, 560.0)) }
+                        theme: if s.ws.light { .Light } else { .Dark }
+                        capacity: VIEW_CAPACITY
+                    })
+                    sh.on_change { i => .Resized { w: i.w, h: i.h, focused: i.focused } }
+                    if !s.flights.is_empty() { sh.every("poll", std.time.millis(30), .Poll) }
+                    if s.dirty { sh.every("save", std.time.millis(800), .SaveNow) }
+                }, { _, s, mut v => draw(s, mut v) }, { mut s, move m, mut cmds =>
+                    s.wall_ns = std.time.wall_ns()
+                    s.seed = random()
+                    if m is .Poll {
+                        while done.try_recv() is .Ok(got) { s.finish(move got) }
+                    }
+                    if m is .SaveNow { keep(mut disk, mut s) }
+                    // The user comes back, maybe from Git or an editor. Look at the files again.
+                    if m is .Resized { focused, .. } && focused && !s.focused {
+                        keep(mut disk, mut s)
+                        if !s.dirty && disk.store.refresh(s.ws, s.extra()) is .Some(l) { s.reload(l) }
+                    }
+                    update(mut s, move m, std.perf.now_ns())
+                    let todo = std.mem.take(mut s.fx)
+                    for fx in move todo {
+                        match move fx {
+                            .Send(job) => { let _ = jobs.try_send(move job) }
+                            .Copy(text) => if !ui.engine.host_clipboard_write(handle, text) { s.note = "Could not copy" }
+                            .Paste => if ui.engine.host_clipboard_read(handle) is .Some(t) { cmds.send(.Pasted(t.clone())) }
+                            .PasteImport => if ui.engine.host_clipboard_read(handle) is .Some(t) { cmds.send(.GotImport(t.clone())) } else {
+                                cmds.send(.ImportFailed("The clipboard has no text."))
+                            }
+                            .Look(dir) => cmds.send(look(if dir.is_empty() { first_dir() } else { dir.clone() }))
+                            .ReadFile(path) => cmds.send(read_file(path))
+                            .FocusUrl => cmds.focus(url_id())
+                            .FocusSearch => cmds.focus(search_id())
+                            .WritePast { id, text } => { let _ = try write_past(disk.store.dir, id, text) }
+                            .ReadPast { id, quiet } => match try read_past(disk.store.dir, id) {
+                                .Ok(text) => cmds.send(.GotPast { id, text: text.clone() })
+                                .Err(_) => if !quiet { s.note = "This response is no longer on disk" }
+                            }
+                            .DropPast(ids) => drop_past(disk.store.dir, ids)
+                        }
+                    }
+                })
+                if !opened && r.is_open(ui.app.MAIN) {
+                    opened = true
+                    let _ = Icon.set()
+                }
+            }
+            disk.retry_ns = 0
+            keep(mut disk, mut s)
+            jobs.close()
+            // Stops requests that still run, so the app closes at once.
+            std.tasks.scope_token().cancel()
+            std.tasks.Task.cancel(move a)
+            std.tasks.Task.cancel(move b)
+            std.tasks.Task.cancel(move c)
+            std.tasks.Task.cancel(move d)
+        }
+        if opened { return 0 }
+        std.sys.Stdio.eprintln("Vein could not open a window.")
+        2
+    }
+}

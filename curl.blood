@@ -1,0 +1,188 @@
+/// Reads and writes `curl` commands, so requests can move in and out of Vein.
+namespace vein
+
+/// Splits a command line the way a shell does: quotes, `\` escapes and line joins.
+pub fn shell_words(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let word = std.bytes.Bytes.new()
+    let open = false
+    let quote: u8 = 0
+    let i: u64 = 0
+    while i < line.len() {
+        let c = line.byte(i)
+        if quote == '\'' {
+            if c == '\'' { quote = 0 } else { word.push_byte(c) }
+        } else if c == '\\' && i + 1 < line.len() {
+            let n = line.byte(i + 1)
+            i += 1
+            if n == '\r' && i + 1 < line.len() && line.byte(i + 1) == '\n' {
+                i += 1
+            } else if n == ' ' && !open {
+                // A joined line pasted into a one-line field: its newline is now a space.
+            } else if n != '\n' {
+                if quote == '"' && n != '"' && n != '\\' && n != '$' && n != '`' { word.push_byte(c) }
+                word.push_byte(n)
+                open = true
+            }
+        } else if quote == '"' {
+            if c == '"' { quote = 0 } else { word.push_byte(c) }
+        } else if c == '\'' || c == '"' {
+            quote = c
+            open = true
+        } else if c == ' ' || c == '\n' || c == '\t' || c == '\r' {
+            if open { out.push(word.to_str() ?? ""); word.clear(); open = false }
+        } else {
+            word.push_byte(c)
+            open = true
+        }
+        i += 1
+    }
+    if open { out.push(word.to_str() ?? "") }
+    out
+}
+
+pub fn is_curl(text: str) -> bool { text.trim().starts_with("curl ") }
+
+/// Flags that take a value Vein does not use. The value must still be skipped.
+const SKIPPED: [str; 14] = [
+    "-o", "--output", "-m", "--max-time", "--connect-timeout", "-x", "--proxy", "--cacert", "--cert", "--key",
+    "-w", "--write-out", "--retry", "--resolve",
+]
+
+priv fn split_header(line: str) -> Option<Pair> {
+    let .Ok(at) = (try line.find(":")) else { return .None }
+    .Some(Pair { name: line[..at].trim(), value: line[at + 1..].trim() })
+}
+
+/// Reads a `curl` command. `.None` when it has no address.
+pub fn parse_curl(line: str) -> Option<Request> {
+    let words = shell_words(line)
+    if words.len() < 2 || words[0] != "curl" { return .None }
+    let r = Request { id: 0 }
+    let method: str = ""
+    let data: Vec<str> = []
+    let json = false
+    let as_query = false
+    let i: u64 = 1
+    while i < words.len() {
+        let w = words[i].clone()
+        i += 1
+        if !w.starts_with("-") || w == "-" {
+            if r.url.is_empty() { r.url = w }
+            continue
+        }
+        // `--name=value` and `-XPOST` carry their value in the same word.
+        let flag = w.clone()
+        let joined: Option<str> = .None
+        if !w.starts_with("--") && w.len() > 2 && (w.starts_with("-X") || w.starts_with("-H") || w.starts_with("-d") || w.starts_with("-u")) {
+            flag = w[..2].clone()
+            joined = .Some(w[2..].clone())
+        }
+        let takes = match flag {
+            "-X" | "--request" | "-H" | "--header" | "-d" | "--data" | "--data-raw" | "--data-binary" | "--data-ascii" => true
+            "--data-urlencode" | "--json" | "-u" | "--user" | "--url" | "-A" | "--user-agent" | "-b" | "--cookie" | "-e" | "--referer" => true
+            _ => false
+        }
+        if !takes {
+            match flag {
+                "-I" | "--head" => method = "HEAD"
+                "-G" | "--get" => as_query = true
+                _ => { for s in SKIPPED { if s == flag { i += 1; break } } }
+            }
+            continue
+        }
+        let value: str = ""
+        if joined is .Some(v) { value = v.clone() } else if i < words.len() { value = words[i].clone(); i += 1 }
+        match flag {
+            "-X" | "--request" => method = value
+            "--url" => r.url = value
+            "-A" | "--user-agent" => r.headers.push(Pair { name: "User-Agent", value })
+            "-b" | "--cookie" => r.headers.push(Pair { name: "Cookie", value })
+            "-e" | "--referer" => r.headers.push(Pair { name: "Referer", value })
+            "-u" | "--user" => {
+                r.auth.kind = .Basic
+                if (try value.find(":")) is .Ok(at) {
+                    r.auth.user = value[..at].clone()
+                    r.auth.password = value[at + 1..].clone()
+                } else { r.auth.user = value }
+            }
+            "-H" | "--header" => {
+                if split_header(value) is .Some(p) {
+                    let low = p.name.lower()
+                    if low == "authorization" && p.value.starts_with("Bearer ") {
+                        r.auth.kind = .Bearer
+                        r.auth.token = p.value[7..].trim()
+                    } else {
+                        if low == "content-type" && p.value.contains("json") { json = true }
+                        r.headers.push(p.clone())
+                    }
+                }
+            }
+            "--json" => { json = true; data.push(value) }
+            _ => data.push(value)
+        }
+    }
+    if r.url.is_empty() { return .None }
+    if data.len() > 0 {
+        let body = std.text.join(data, "&")
+        if as_query {
+            r.url.push(if r.url.contains("?") { "&" } else { "?" })
+            r.url.push(body)
+        } else {
+            if method.is_empty() { method = "POST" }
+            let lead = body.trim()
+            if json || lead.starts_with("{") || lead.starts_with("[") {
+                r.body_kind = .Json
+                r.body = std.json.format_pretty(body) ?? body.clone()
+            } else {
+                r.body_kind = .Text
+                r.body = move body
+                let typed = false
+                for h in r.headers { if h.name.lower() == "content-type" { typed = true } }
+                if !typed { r.headers.push(Pair { name: "Content-Type", value: "application/x-www-form-urlencoded" }) }
+            }
+        }
+    }
+    r.method = "GET"
+    let upper = method.upper()
+    for m in METHODS { if m == upper { r.method = m.clone() } }
+    r.name = name_from_url(r.url)
+    .Some(r)
+}
+
+/// A short name for a request: the last part of its path, or its host.
+pub fn name_from_url(url: str) -> str {
+    let s = url.clone()
+    if (try s.find("://")) is .Ok(at) { s = s[at + 3..].clone() }
+    if (try s.find("?")) is .Ok(at) { s = s[..at].clone() }
+    let parts = s.split("/")
+    let i = parts.len()
+    while i > 0 {
+        i -= 1
+        if !parts[i].is_empty() { return parts[i].clone() }
+    }
+    "New request"
+}
+
+priv fn quote(s: str) -> str {
+    let safe = s.replace("'", "'\\''")
+    "'$safe'"
+}
+
+/// Writes the request as a `curl` command, with variables filled in.
+pub fn to_curl(r: Request, mut sc: Scope) -> str fails { Invalid } {
+    let req = compose(r, mut sc)?
+    let out = "curl"
+    if r.method == "HEAD" { out.push(" -I") } else if r.method != "GET" { out.push(" -X ${r.method}") }
+    out.push(" ${quote(req.url)}")
+    for h in req.headers.entries() {
+        if h.name == "User-Agent" && std.text.from_utf8_lossy(h.value) == USER_AGENT { continue }
+        if h.name == "Accept" && std.text.from_utf8_lossy(h.value) == "*/*" { continue }
+        let line = "${h.name}: ${std.text.from_utf8_lossy(h.value)}"
+        out.push(" \\\n  -H ${quote(line)}")
+    }
+    if req.body is .Bytes(b) {
+        out.push(" \\\n  --data-raw ${quote(std.text.from_utf8_lossy(b))}")
+    }
+    out
+}

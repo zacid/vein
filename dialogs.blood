@@ -1,0 +1,224 @@
+/// Draws the dialogs: variables, folder settings, moving, cookies and import.
+namespace vein
+
+/// Like `ui.kit.dialog`, but wide enough for tables.
+priv fn sheet(mut v: ui.View<Msg>, key: str, title: str, w: f32, p: Palette, body: |mut ui.View<Msg>| -> ()) {
+    let back = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.srgb(0u8, 0u8, 0u8, if p.light { 0.36 } else { 0.56 })) })
+    v.stack(key, ui.Box { style: back, h: .Fill }) { mut v =>
+        let clear = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
+        v.rect("backdrop", ui.Box { style: clear, h: .Fill })
+        v.on_click(.Open(.None))
+        v.decorative()
+        v.col("center", ui.Box.fill()) { mut v =>
+            v.spacer("top", .Fixed(0.0), .Fill)
+            v.row("middle", ui.Box { h: .Hug }) { mut v =>
+                v.spacer("left", .Fill, .Fixed(0.0))
+                let panel = v.style(ui.Style {
+                    overlay: true, blocks_input: true, bg: .Some(p.t.surface), border_w: 1.0
+                    border: .Some(p.t.border), radius: 10.0, pad: ui.Insets.all(18.0)
+                })
+                v.col("panel", ui.Box { style: panel, w: .Fixed(w), h: .Hug, gap: 12.0 }) { mut v =>
+                    v.describe_dialog()
+                    v.key(.Escape, ui.Mods {}, .Open(.None))
+                    let head = v.style(ui.Style { font: ui.Font.sized(16.0, ui.FACE_SEMIBOLD), color: .Some(p.t.text) })
+                    v.text("title", title, head)
+                    body(mut v)
+                }
+                v.spacer("right", .Fill, .Fixed(0.0))
+            }
+            v.spacer("bottom", .Fixed(0.0), .Fill)
+        }
+    }
+}
+
+priv fn label(mut v: ui.View<Msg>, key: str, text: str, p: Palette) {
+    let ink = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_SEMIBOLD), color: .Some(p.t.text) })
+    v.text(key, text, ink)
+}
+
+priv fn done(mut v: ui.View<Msg>, p: Palette) { close(mut v, "Done", p) }
+
+priv fn close(mut v: ui.View<Msg>, word: str, p: Palette) {
+    v.row("end", ui.Box { h: .Fixed(34.0) }) { mut v =>
+        v.space()
+        ui.kit.button(mut v, "done", word, ui.kit.ButtonStyle { kind: .Primary }, p.kit, .Open(.None))
+    }
+}
+
+/// What a table may take of the window, when everything else in its dialog needs `rest`.
+priv fn room(s: State, rest: f32) -> f32 { std.num.clamp(s.h - rest, 90.0, 320.0) }
+
+pub fn dialogs(mut v: ui.View<Msg>, s: State, p: Palette) {
+    match s.dialog {
+        .None => {}
+        .Variables => variables(mut v, s, p)
+        .Folder(id) => if s.ws.find_folder(id) is .Some(i) { folder(mut v, s, s.ws.folders[i], p) }
+        .Move(id) => move_dialog(mut v, s, id, p)
+        .Cookies => cookie_list(mut v, s, p)
+        .Import => import_dialog(mut v, s, p)
+    }
+}
+
+priv fn variables(mut v: ui.View<Msg>, s: State, p: Palette) {
+    if s.ws.active_env == 0 || s.ws.active_env > s.ws.environments.len() { return }
+    let at = s.ws.active_env - 1
+    let mine: Vec<u64> = []
+    for i in 0..s.saved.len() { if s.saved[i].env == s.ws.environments[at].name { mine.push(i) } }
+    sheet(mut v, "variables", "Environment", 640.0, p) { mut v =>
+        note(mut v, "how", "Write {{name}} in a URL, header or body. A secret value stays on this computer.", p)
+        v.row("env", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+            field(mut v, "name", "Environment name", s.ws.environments[at].name, p, .Fill) { move t => .RenameEnvironment(t) }
+            small(mut v, "new", "New", p, .NewEnvironment)
+            let kind: ui.kit.ButtonKind = if s.confirm { .Danger } else { .Secondary }
+            ui.kit.button(mut v, "delete", if s.confirm { "Really delete?" } else { "Delete" },
+                ui.kit.ButtonStyle { size: .Sm, kind }, p.kit, .DeleteEnvironment)
+        }
+        pairs(mut v, s.ws.environments[at].vars, .Vars, s.reveal, p, room(s, if mine.is_empty() { 260.0 } else { 390.0 }))
+        if !mine.is_empty() {
+            label(mut v, "saved", "Saved from responses", p)
+            v.scroll("values", ui.Box { h: .Fixed(96.0), gap: 4.0 }) { mut v =>
+                let ink = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_REGULAR), color: .Some(p.t.text) })
+                for i in mine {
+                    v.row_ix(i, ui.Box { h: .Fixed(28.0), gap: 8.0, align: .Center }) { mut v =>
+                        v.text_box("name", s.saved[i].name, .Fixed(150.0), .Fixed(17.0), ink)
+                        v.text_box("value", brief(s.saved[i].value), .Fill, .Fixed(17.0), ink)
+                        ui.kit.icon_button(mut v, "drop", "Remove ${s.saved[i].name}", "trash", .Sm, .Ghost, p.kit, .DropSaved(i))
+                    }
+                }
+            }
+        }
+        done(mut v, p)
+    }
+}
+
+/// One line of a long value.
+pub fn brief(text: str) -> str {
+    let one = text.replace("\n", " ")
+    if one.len() <= 120 { return one }
+    "${one[..one.floor_char_boundary(120)]}…"
+}
+
+priv fn folder(mut v: ui.View<Msg>, s: State, f: Folder, p: Palette) {
+    sheet(mut v, "folder", if f.parent == 0 { "Collection" } else { "Folder" }, 640.0, p) { mut v =>
+        v.row("name", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+            field(mut v, "text", "Name", f.name, p, .Fill) { move t => .RenameFolder(t) }
+            ui.kit.icon_button(mut v, "up", "Move up", "arrow.up", .Sm, .Secondary, p.kit, .Shift(true))
+            ui.kit.icon_button(mut v, "down", "Move down", "arrow.down", .Sm, .Secondary, p.kit, .Shift(false))
+        }
+        v.row("acts", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+            small(mut v, "request", "New request", p, .NewRequest(f.id))
+            small(mut v, "inner", "New folder inside", p, .NewFolder(f.id))
+            small(mut v, "move", "Move", p, .Open(.Move(f.id)))
+            v.space()
+            let kind: ui.kit.ButtonKind = if s.confirm { .Danger } else { .Secondary }
+            ui.kit.button(mut v, "delete", if s.confirm { "Delete with all its requests?" } else { "Delete" },
+                ui.kit.ButtonStyle { size: .Sm, kind }, p.kit, .DeleteFolder)
+        }
+        label(mut v, "auth", "Auth", p)
+        v.col("form", ui.Box { gap: 8.0, h: .Hug }) { mut v => auth_form(mut v, s, f.id, f.parent, f.auth, 600.0, p) }
+        label(mut v, "vars", "Variables for the requests in here", p)
+        pairs(mut v, f.vars, .FolderVars, s.reveal, p, room(s, 440.0))
+        done(mut v, p)
+    }
+}
+
+priv fn move_dialog(mut v: ui.View<Msg>, s: State, id: u64, p: Palette) {
+    let to = s.targets(id)
+    sheet(mut v, "move", "Move to", 480.0, p) { mut v =>
+        if to.is_empty() { note(mut v, "none", "There is no other folder. Make one first.", p) }
+        let item = v.style(ui.Style {
+            font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(p.t.text), radius: 6.0, pad: ui.Insets.xy(10.0, 6.0)
+            bg: .Some(ui.Color.clear()), hover_bg: .Some(p.t.border)
+        })
+        v.scroll("list", ui.Box { h: .Fixed(room(s, 260.0)), gap: 2.0 }) { mut v =>
+            for i in 0..to.len() {
+                v.row_ix(i, ui.Box { h: .Fixed(30.0) }) { mut v => v.button_box("go", tail(to[i].1), .Fill, .Fixed(30.0), item, .MoveTo(to[i].0)) }
+            }
+        }
+        v.row("end", ui.Box { h: .Fixed(34.0) }) { mut v =>
+            v.space()
+            ui.kit.button(mut v, "done", "Cancel", ui.kit.ButtonStyle { kind: .Secondary }, p.kit, .Open(.None))
+        }
+    }
+}
+
+/// The end of a long path, which is the part that tells folders apart.
+pub fn tail(path: str) -> str {
+    if path.len() <= 60 { return path.clone() }
+    "…${path[path.floor_char_boundary(path.len() - 56)..]}"
+}
+
+/// The most cookies that the dialog draws.
+priv const SHOWN: u64 = 200
+
+priv fn cookie_list(mut v: ui.View<Msg>, s: State, p: Palette) {
+    sheet(mut v, "cookies", "Cookies", 640.0, p) { mut v =>
+        note(mut v, "how", "Servers set these. Vein sends them back to the same site, and keeps them on this computer.", p)
+        if s.cookies.is_empty() { label(mut v, "none", "There are no cookies.", p) } else {
+            let ink = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_REGULAR), color: .Some(p.t.text) })
+            v.scroll("list", ui.Box { h: .Fixed(room(s, 260.0)), gap: 4.0 }) { mut v =>
+                for i in 0..std.num.min(s.cookies.len(), SHOWN) {
+                    v.row_ix(i, ui.Box { h: .Fixed(28.0), gap: 8.0, align: .Center }) { mut v =>
+                        v.text_box("site", "${s.cookies[i].domain}${s.cookies[i].path}", .Fixed(190.0), .Fixed(17.0), ink)
+                        v.text_box("name", s.cookies[i].name, .Fixed(130.0), .Fixed(17.0), ink)
+                        v.text_box("value", brief(s.cookies[i].value), .Fill, .Fixed(17.0), ink)
+                        ui.kit.icon_button(mut v, "drop", "Remove ${s.cookies[i].name}", "trash", .Sm, .Ghost, p.kit, .DropCookie(i))
+                    }
+                }
+            }
+            if s.cookies.len() > SHOWN { note(mut v, "more", "And ${s.cookies.len() - SHOWN} more.", p) }
+        }
+        v.row("end", ui.Box { h: .Fixed(34.0), gap: 6.0 }) { mut v =>
+            v.space()
+            if !s.cookies.is_empty() { ui.kit.button(mut v, "clear", "Remove all", ui.kit.ButtonStyle { kind: .Secondary }, p.kit, .ClearCookies) }
+            ui.kit.button(mut v, "done", "Done", ui.kit.ButtonStyle { kind: .Primary }, p.kit, .Open(.None))
+        }
+    }
+}
+
+priv fn import_dialog(mut v: ui.View<Msg>, s: State, p: Palette) {
+    sheet(mut v, "import", "Import", 600.0, p) { mut v =>
+        note(mut v, "how", "Postman, Insomnia, OpenAPI and Swagger files, or a curl command. This adds to your workspace.", p)
+        v.row("file", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+            field(mut v, "path", "Path of a file or folder", s.import_path, p, .Fill) { move t => .ImportPath(t) }
+            v.on_key(.Enter, ui.Mods {}, .ImportFile)
+            small(mut v, "open", "Open", p, .ImportFile)
+            small(mut v, "paste", "Paste text", p, .PasteImport)
+        }
+        file_list(mut v, s, p)
+        if !s.import_report.is_empty() {
+            label(mut v, "result", s.import_report[0], p)
+            if s.import_report.len() > 1 {
+                let ink = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(p.t.muted) })
+                v.scroll("notes", ui.Box { h: .Fixed(std.num.min(room(s, 440.0), std.num.min(s.import_report.len(), 7).to_f32() * 22.0)), gap: 5.0 }) { mut v =>
+                    for i in 1..s.import_report.len() {
+                        v.row_ix(i, ui.Box { h: .Hug }) { mut v => v.text_box("line", s.import_report[i], .Fill, .Hug, ink) }
+                    }
+                }
+            }
+        }
+        done(mut v, p)
+    }
+}
+
+priv fn file_list(mut v: ui.View<Msg>, s: State, p: Palette) {
+    let edge = v.style(ui.Style { bg: .Some(p.t.bg), border_w: 1.0, border: .Some(p.t.border), radius: 8.0, pad: ui.Insets.all(6.0) })
+    let ink = ui.Style {
+        font: ui.Font.sized(12.5, ui.FACE_REGULAR), color: .Some(p.t.text), radius: 5.0, pad: ui.Insets.xy(8.0, 5.0)
+        bg: .Some(ui.Color.clear()), hover_bg: .Some(p.t.border)
+    }
+    let file = v.style(ink)
+    ink.color = .Some(p.t.muted)
+    let folder = v.style(ink)
+    v.scroll("files", ui.Box { h: .Fixed(room(s, if s.import_report.is_empty() { 260.0 } else { 440.0 })), gap: 0.0, style: edge }) { mut v =>
+        for i in 0..s.import_list.len() {
+            let path = s.import_list[i].path.clone()
+            v.row_ix(i, ui.Box { h: .Fixed(27.0) }) { mut v =>
+                if s.import_list[i].folder {
+                    v.button_box("go", "▸  ${s.import_list[i].name}", .Fill, .Fixed(27.0), folder, .Browse(path))
+                } else { v.button_box("go", s.import_list[i].name, .Fill, .Fixed(27.0), file, .ImportPick(path)) }
+            }
+        }
+        if s.import_list.is_empty() { note(mut v, "none", "There are no files to import here.", p) }
+    }
+}

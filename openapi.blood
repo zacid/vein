@@ -1,0 +1,330 @@
+/// Turns an API description (OpenAPI 3 or Swagger 2) into ready requests: one folder per tag,
+/// with example values and bodies.
+namespace vein
+
+const VERBS: [str; 7] = ["get", "post", "put", "patch", "delete", "head", "options"]
+
+/// Gives `n` to `use`, or what its `$ref` points to in the same file. Says whether it was found. A
+/// few steps are enough, and stop a circle.
+priv fn reach(root: std.json.DocNode, n: std.json.DocNode, use: |std.json.DocNode| -> ()) -> bool { reach_on(root, n, 8, use) }
+
+priv fn reach_on(root: std.json.DocNode, n: std.json.DocNode, left: u64, use: |std.json.DocNode| -> ()) -> bool {
+    let to = word(n, "$$ref")
+    if to.is_empty() { use(n); return true }
+    if left == 0 || !to.starts_with("#/") { return false }
+    walk(root, root, pointer(to), 0, left - 1, use)
+}
+
+/// The names in a reference such as `#/paths/~1users`.
+priv fn pointer(to: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let parts = to.split("/")
+    for i in 1..parts.len() { out.push(unescape(parts[i].replace("+", "%2B")).replace("~1", "/").replace("~0", "~")) }
+    out
+}
+
+/// Goes down a JSON pointer, one part at a time.
+priv fn walk(root: std.json.DocNode, n: std.json.DocNode, parts: Vec<str>, at: u64, left: u64, use: |std.json.DocNode| -> ()) -> bool {
+    if at == parts.len() { return reach_on(root, n, left, use) }
+    let .Some(next) = n.get(parts[at]) else { return false }
+    walk(root, next, parts, at + 1, left, use)
+}
+
+priv fn read_openapi(root: std.json.DocNode, mut im: Import) fails { BadImport } {
+    let .Some(paths) = root.get("paths") else { fail BadImport { why: "This API description has no paths." } }
+    let title: str = if root.get("info") is .Some(i) { word(i, "title") } else { "" }
+    let base = openapi_base(root, mut im)
+    let auth = openapi_auth(root, root, mut im)
+    if auth.kind is .Inherit { auth.kind = .None }
+    let home = im.ws.add_folder(0, Folder { id: 0, name: or_name(title, "API"), vars: [Pair { name: "base_url", value: base }], auth })
+    if !paths.is_object() { return }
+    let tags: Map<str, u64> = Map.new()
+    let it = paths.fields()
+    while it.next(paths) is .Some(p) {
+        let path = p.key_str()
+        let found = reach(root, p.value) { item => openapi_path(root, item, path, home, mut tags, mut im) }
+        if !found { im.note("A path in another file was left out") }
+    }
+}
+
+priv fn openapi_path(root: std.json.DocNode, item: std.json.DocNode, path: str, home: u64, mut tags: Map<str, u64>, mut im: Import) {
+    for verb in VERBS {
+        let .Some(op) = item.get(verb) else { continue }
+        let folder = home
+        if op.get("tags") is .Some(t) && t.at(0) is .Some(first) && !spelled(first).is_empty() {
+            let tag = spelled(first)
+            if tags.lookup(tag) is .Some(id) { folder = id } else {
+                folder = im.ws.add_folder(home, Folder { id: 0, name: tag.clone() })
+                tags.insert(tag, folder)
+            }
+        }
+        openapi_request(root, item, op, path, verb, folder, home, mut im)
+    }
+}
+
+priv fn openapi_base(root: std.json.DocNode, mut im: Import) -> str {
+    let out: str = ""
+    if root.get("swagger") is .Some(_) {
+        let host = word(root, "host")
+        let scheme: str = "https"
+        if root.get("schemes") is .Some(s) && !raw_text(s).contains("https") && s.at(0) is .Some(one) { scheme = spelled(one) }
+        if !host.is_empty() { out = "$scheme://$host${word(root, "basePath")}" }
+    } else if root.get("servers") is .Some(list) && list.at(0) is .Some(s) {
+        out = word(s, "url")
+        if s.get("variables") is .Some(vars) && vars.is_object() {
+            let it = vars.fields()
+            while it.next(vars) is .Some(v) { out = out.replace("{${v.key_str()}}", word(v.value, "default")) }
+        }
+    }
+    while out.ends_with("/") { out = out[..out.len() - 1].clone() }
+    if !out.contains("://") { im.note("The file names no server. Set the variable base_url of the collection") }
+    out
+}
+
+/// The auth that `n` asks for: the first scheme that it lists.
+priv fn openapi_auth(root: std.json.DocNode, n: std.json.DocNode, mut im: Import) -> Auth {
+    let .Some(list) = n.get("security") else { return Auth {} }
+    let .Some(first) = list.at(0) else { return Auth { kind: .None } }
+    if !first.is_object() { return Auth {} }
+    let it = first.fields()
+    let .Some(need) = it.next(first) else { return Auth { kind: .None } }
+    let schemes = root.get("securityDefinitions")
+    if root.get("components") is .Some(c) { schemes = c.get("securitySchemes") }
+    let .Some(all) = schemes else { return Auth {} }
+    let .Some(link) = all.get(need.key_str()) else { return Auth {} }
+    let out = Auth {}
+    let _ = reach(root, link) { s => out = scheme_auth(s, mut im) }
+    out
+}
+
+priv fn scheme_auth(s: std.json.DocNode, mut im: Import) -> Auth {
+    let kind = word(s, "type")
+    let scheme = word(s, "scheme").lower()
+    if kind == "apiKey" && word(s, "in") != "cookie" {
+        return Auth { kind: .ApiKey, key_name: word(s, "name"), token: "{{api_key}}", in_query: word(s, "in") == "query" }
+    }
+    if kind == "basic" || (kind == "http" && scheme == "basic") { return Auth { kind: .Basic, user: "{{user}}", password: "{{password}}" } }
+    if kind == "http" && scheme == "bearer" { return Auth { kind: .Bearer, token: "{{token}}" } }
+    if kind == "oauth2" || kind == "openIdConnect" {
+        im.note("Vein cannot sign in with OAuth. Put a token in the variable token")
+        return Auth { kind: .Bearer, token: "{{token}}" }
+    }
+    im.note("Vein cannot sign in with \"$kind\". Set the auth by hand")
+    Auth { kind: .None }
+}
+
+priv fn openapi_request(
+    root: std.json.DocNode, item: std.json.DocNode, op: std.json.DocNode, path: str, verb: str, folder: u64, home: u64, mut im: Import
+) {
+    let auth = openapi_auth(root, op, mut im)
+    let r = Request { id: 0, name: word(op, "summary").trim(), method: verb.upper(), auth }
+    if r.name.is_empty() { r.name = word(op, "operationId") }
+    if r.name.is_empty() { r.name = "${r.method} $path" }
+    let tail = path.replace("{", "{{").replace("}", "}}")
+    r.url = "{{base_url}}$tail"
+    let seen: Vec<str> = []
+    // The operation's own parameters go before those of its path, and replace them.
+    if op.get("parameters") is .Some(list) { openapi_parameters(root, list, home, mut seen, mut r, mut im) }
+    if item.get("parameters") is .Some(list) { openapi_parameters(root, list, home, mut seen, mut r, mut im) }
+    openapi_body(root, op, mut r, mut im)
+    let _ = im.ws.add(folder, move r)
+}
+
+priv fn openapi_parameters(root: std.json.DocNode, list: std.json.DocNode, home: u64, mut seen: Vec<str>, mut r: Request, mut im: Import) {
+    if !list.is_array() { return }
+    let it = list.elems()
+    while it.next(list) is .Some(link) {
+        let found = reach(root, link) { p =>
+            let key = "${word(p, "in")} ${word(p, "name")}"
+            if !seen.contains(key) {
+                seen.push(key)
+                openapi_parameter(root, p, home, mut r, mut im)
+            }
+        }
+        if !found { im.note("A parameter in another file was left out") }
+    }
+}
+
+priv fn openapi_parameter(root: std.json.DocNode, p: std.json.DocNode, home: u64, mut r: Request, mut im: Import) {
+    let name = word(p, "name")
+    let place = word(p, "in")
+    let budget = MAX_EXAMPLE
+    if place == "body" {
+        let .Some(s) = p.get("schema") else { return }
+        let text = example(root, s, 0, mut budget)
+        r.body_kind = .Json
+        r.body = std.json.format_pretty(text) ?? text
+        return
+    }
+    let raw: str = ""
+    if p.get("example") is .Some(x) { raw = raw_text(x) } else if first_example(root, p) is .Some(x) { raw = x } else {
+        let schema = p
+        if p.get("schema") is .Some(s) { schema = s }
+        raw = example(root, schema, 0, mut budget)
+    }
+    let value = plain(raw)
+    // A list goes as `a,b` by default.
+    if raw.starts_with("[") { let inner = value[1..value.len() - 1].clone(); value = inner.replace("\"", "") }
+    let on = truth(p, "required")
+    match place {
+        "query" => r.params.push(Pair { name, value, on })
+        "header" => r.headers.push(Pair { name, value, on })
+        "formData" => { r.body_kind = .Form; r.form.push(Pair { name, value, on }) }
+        "path" => if im.ws.find_folder(home) is .Some(i) {
+            // A value to start with, so the request works at once.
+            for v in im.ws.folders[i].vars { if v.name == name { return } }
+            im.ws.folders[i].vars.push(Pair { name, value })
+        }
+        _ => im.note("A cookie parameter was left out")
+    }
+}
+
+/// The first of several named examples, as raw JSON.
+priv fn first_example(root: std.json.DocNode, n: std.json.DocNode) -> Option<str> {
+    let .Some(all) = n.get("examples") else { return .None }
+    if !all.is_object() { return .None }
+    let it = all.fields()
+    let .Some(one) = it.next(all) else { return .None }
+    let out: Option<str> = .None
+    let _ = reach(root, one.value) { e => if e.get("value") is .Some(v) { out = .Some(raw_text(v)) } }
+    out
+}
+
+/// The kind of body to use: JSON first, whatever the order in the file.
+priv fn best_kind(content: std.json.DocNode) -> str {
+    let best: str = ""
+    if !content.is_object() { return best }
+    let it = content.fields()
+    while it.next(content) is .Some(f) {
+        if f.key_str().contains("json") { return f.key_str() }
+        if best.is_empty() { best = f.key_str() }
+    }
+    best
+}
+
+priv fn openapi_body(root: std.json.DocNode, op: std.json.DocNode, mut r: Request, mut im: Import) {
+    let .Some(link) = op.get("requestBody") else { return }
+    let found = reach(root, link) { b => openapi_content(root, b, mut r, mut im) }
+    if !found { im.note("A body in another file was left out") }
+}
+
+priv fn openapi_content(root: std.json.DocNode, b: std.json.DocNode, mut r: Request, mut im: Import) {
+    let .Some(content) = b.get("content") else { return }
+    let kind = best_kind(content)
+    let .Some(got) = content.get(kind) else { return }
+    if kind == "application/octet-stream" || kind.starts_with("image/") || kind.starts_with("video/") || kind.starts_with("audio/") {
+        im.note("A file body was left out. Vein cannot send files yet")
+        return
+    }
+    let budget = MAX_EXAMPLE
+    let raw: str = ""
+    if got.get("example") is .Some(x) { raw = raw_text(x) } else if first_example(root, got) is .Some(x) { raw = x } else if got.get("schema") is .Some(s) {
+        raw = example(root, s, 0, mut budget)
+    }
+    if kind.contains("form") {
+        r.body_kind = .Form
+        if kind.contains("multipart") { im.note("A multipart form became a simple form. Vein cannot send files yet") }
+        if (try std.json.Doc.parse(raw)) is .Ok(doc) {
+            let n = doc.root()
+            if !n.is_object() { return }
+            let it = n.fields()
+            while it.next(n) is .Some(f) { r.form.push(Pair { name: f.key_str(), value: plain(raw_text(f.value)) }) }
+        }
+    } else if kind.contains("json") || kind == "*/*" {
+        r.body_kind = .Json
+        r.body = std.json.format_pretty(raw) ?? raw
+        if kind.contains("json") && kind != "application/json" { put_content_type(mut r, kind) }
+    } else {
+        r.body_kind = .Text
+        r.body = plain(raw)
+        put_content_type(mut r, kind)
+    }
+}
+
+/// How many values one example may hold, and how deep it goes. Schemas can contain themselves.
+priv const MAX_EXAMPLE: u64 = 500
+priv const EXAMPLE_DEPTH: u64 = 8
+
+/// An example value for a schema, as JSON.
+priv fn example(root: std.json.DocNode, link: std.json.DocNode, depth: u64, mut budget: u64) -> str {
+    if budget == 0 || depth > EXAMPLE_DEPTH { return "null" }
+    budget -= 1
+    let to = word(link, "$$ref")
+    if to.is_empty() { return example_of(root, link, depth, mut budget) }
+    if to.starts_with("#/") { example_at(root, root, pointer(to), depth, mut budget) } else { "null" }
+}
+
+/// Goes down to a referenced schema. `reach` cannot do this: schemas can contain themselves.
+priv fn example_at(root: std.json.DocNode, n: std.json.DocNode, parts: Vec<str>, depth: u64, mut budget: u64) -> str {
+    if parts.is_empty() { return example(root, n, depth + 1, mut budget) }
+    let .Some(next) = n.get(parts[0]) else { return "null" }
+    example_at(root, next, parts.slice(1, parts.len()), depth, mut budget)
+}
+
+priv fn example_of(root: std.json.DocNode, s: std.json.DocNode, depth: u64, mut budget: u64) -> str {
+    for key in ["example", "default", "const"] { if s.get(key) is .Some(v) { return raw_text(v) } }
+    for key in ["examples", "enum"] { if s.get(key) is .Some(v) && v.at(0) is .Some(first) { return raw_text(first) } }
+    for key in ["oneOf", "anyOf"] {
+        if s.get(key) is .Some(v) && v.at(0) is .Some(first) { return example(root, first, depth + 1, mut budget) }
+    }
+    if s.get("properties") is .Some(_) || s.get("allOf") is .Some(_) {
+        let names: Vec<str> = []
+        let parts: Vec<str> = []
+        gather(root, s, depth, mut budget, mut names, mut parts)
+        return "{${std.text.join(parts, ",")}}"
+    }
+    let kind = word(s, "type")
+    // OpenAPI 3.1 allows a list, such as ["string", "null"].
+    if s.get("type") is .Some(t) && t.at(0) is .Some(first) {
+        kind = spelled(first)
+        if kind == "null" && t.at(1) is .Some(second) { kind = spelled(second) }
+    }
+    match kind {
+        "object" => "{}"
+        "array" => if s.get("items") is .Some(i) && depth < EXAMPLE_DEPTH { "[${example(root, i, depth + 1, mut budget)}]" } else { "[]" }
+        "integer" | "number" => if s.get("minimum") is .Some(m) && m.is_number() { raw_text(m) } else { "0" }
+        "boolean" => "true"
+        "null" => "null"
+        _ => match word(s, "format") {
+            "date" => "\"2025-01-31\""
+            "date-time" => "\"2025-01-31T12:00:00Z\""
+            "uuid" => "\"3fa85f64-5717-4562-b3fc-2c963f66afa6\""
+            "email" => "\"user@example.com\""
+            "uri" => "\"https://example.com\""
+            _ => "\"string\""
+        }
+    }
+}
+
+/// Collects the fields of an object, also those of its `allOf` parts.
+priv fn gather(root: std.json.DocNode, s: std.json.DocNode, depth: u64, mut budget: u64, mut names: Vec<str>, mut parts: Vec<str>) {
+    if s.get("properties") is .Some(props) && props.is_object() {
+        let it = props.fields()
+        while it.next(props) is .Some(f) {
+            if budget == 0 { return }
+            let name = f.key_str()
+            // The server fills in the read-only ones.
+            let hidden = false
+            let _ = reach(root, f.value) { p => hidden = truth(p, "readOnly") }
+            if hidden || names.contains(name) { continue }
+            parts.push("${std.json.encode(name)}:${example(root, f.value, depth + 1, mut budget)}")
+            names.push(name)
+        }
+    }
+    let .Some(all) = s.get("allOf") else { return }
+    if depth >= EXAMPLE_DEPTH || !all.is_array() { return }
+    let it = all.elems()
+    while it.next(all) is .Some(link) {
+        let to = word(link, "$$ref")
+        if to.is_empty() { gather(root, link, depth + 1, mut budget, mut names, mut parts) } else if to.starts_with("#/") {
+            gather_at(root, root, pointer(to), depth + 1, mut budget, mut names, mut parts)
+        }
+    }
+}
+
+priv fn gather_at(
+    root: std.json.DocNode, n: std.json.DocNode, path: Vec<str>, depth: u64, mut budget: u64, mut names: Vec<str>, mut parts: Vec<str>
+) {
+    if path.is_empty() { gather(root, n, depth, mut budget, mut names, mut parts); return }
+    if n.get(path[0]) is .Some(next) { gather_at(root, next, path.slice(1, path.len()), depth, mut budget, mut names, mut parts) }
+}

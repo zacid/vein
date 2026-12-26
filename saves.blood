@@ -1,0 +1,29 @@
+/// Takes values out of a response, such as a token, so that later requests can use them.
+namespace vein
+
+/// The longest value that Vein saves.
+priv const MAX_SAVED: u64 = 65_536
+
+/// The value that `rule` finds: `header:Name`, or a JSONPath into the body.
+pub fn saved_value(rule: str, r: Reply) -> str fails { BadPath } {
+    let text = rule.trim()
+    if text.lower().starts_with("header:") {
+        let name = text[7..].trim().lower()
+        for h in r.headers { if h.name.lower() == name { return h.value.clone() } }
+        fail BadPath { why: "The response has no header \"$name\"." }
+    }
+    if text.is_empty() { fail BadPath { why: "Say where the value is, such as $$.token or header:ETag." } }
+    let got = parse_path(text)?.find(r.text)?
+    if got.values.is_empty() { fail BadPath { why: "Nothing in the response matches $text." } }
+    let value = plain(got.values[0])
+    if value.len() > MAX_SAVED { fail BadPath { why: "The value at $text is larger than 64 KB." } }
+    value
+}
+
+/// Puts `value` in place of the saved value with this name in this environment.
+pub fn put_saved(mut all: Vec<Saved>, env: str, name: str, value: str) {
+    for i in 0..all.len() {
+        if all[i].env == env && all[i].name == name { all[i].value = value.clone(); return }
+    }
+    all.push(Saved { env: env.clone(), name: name.clone(), value: value.clone() })
+}

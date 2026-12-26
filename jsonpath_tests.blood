@@ -1,0 +1,70 @@
+namespace vein
+
+const SHOP: str = "{\"id\":12345678901234567890,\"items\":[{\"n\":\"a\",\"price\":5,\"tags\":[\"x\",\"y\"]},{\"n\":\"b\",\"price\":12.50,\"sale\":true},{\"n\":\"c d\",\"price\":30,\"sale\":null}],\"meta\":{\"n\":\"top\",\"odd key\":1,\"a.b\":2,\"it's\":3},\"größe\":\"é\\n\"}"
+
+priv fn all(path: str) -> str fails { BadPath } { std.text.join(parse_path(path)?.find(SHOP)?.values, " ") }
+priv fn why(path: str) -> str { match try all(path) { .Ok(v) => "found $v", .Err(e) => e.why.clone() } }
+
+test "names, indexes and slices" {
+    assert all("$$.items[0].n")? == "\"a\"" && all("items[0].n")? == "\"a\"" && all(".meta.n")? == "\"top\""
+    assert all("$$['meta']['odd key']")? == "1" && all("$$.meta[\"a.b\"]")? == "2" && all("$$.meta['it\\'s']")? == "3"
+    assert all("$$.items[-1].price")? == "30" && all("$$.items[9].price")? == "" && all("$$.items[-9]")? == ""
+    assert all("$$.items[0:2].price")? == "5 12.50" && all("$$.items[1:].price")? == "12.50 30" && all("$$.items[-2:].price")? == "12.50 30"
+    assert all("$$.items[:-1].price")? == "5 12.50" && all("$$.items[::2].price")? == "5 30"
+    assert all("$$.items[0,2].price")? == "5 30" && all("$$.items[0]['price','n']")? == "5 \"a\""
+    assert all("$$.größe")? == "\"é\\n\"" && all("$$.items[*].n")? == "\"a\" \"b\" \"c d\"" && all("$$.items.*.price")? == "5 12.50 30"
+    assert all("$$")? == SHOP && all("")? == SHOP
+}
+
+test "a deep search finds a name at every level" {
+    assert all("$$..n")? == "\"a\" \"b\" \"c d\" \"top\"" && all("..tags[0]")? == "\"x\"" && all("$$..[1]")?.contains("\"y\"")
+    assert all("$$.items..price")? == "5 12.50 30"
+}
+
+test "filters compare numbers, texts and other fields" {
+    assert all("$$.items[?(@.price > 5)].n")? == "\"b\" \"c d\"" && all("$$.items[?@.price<=12.5].n")? == "\"a\" \"b\""
+    assert all("$$.items[?(@.n == 'c d')].price")? == "30" && all("$$.items[?(@.n != \"b\")].price")? == "5 30"
+    assert all("$$.items[?(@.sale)].n")? == "\"b\" \"c d\"" && all("$$.items[?(!@.sale)].n")? == "\"a\""
+    assert all("$$.items[?(@.sale == true)].n")? == "\"b\"" && all("$$.items[?(@.sale == null)].n")? == "\"c d\""
+    assert all("$$.items[?(@.price > 5 && @.price < 20 || @.n == 'a')].n")? == "\"a\" \"b\""
+    assert all("$$.items[0].tags[?(@ == 'y')]")? == "\"y\"" && all("$$.items[?(@.price == '5')].n")? == ""
+    assert all("$$[?(@.n == 'top')]['a.b']")? == "2"
+}
+
+test "large numbers keep every digit" {
+    assert all("$$.id")? == "12345678901234567890"
+    let p = parse_path("[?(@.id == 12345678901234567891)]")?
+    assert p.find("[{\"id\":12345678901234567890}]")?.values.is_empty()
+}
+
+test "a path that is not right is explained" {
+    assert why("$$.items[").contains("too early") && why("$$.items[x]").contains("at \"x]\"") && why("a b").contains("\" b\"")
+    assert why("$$.").contains("name") && why("$$['a").contains("quote") && why("$$[?(@.a == )]").contains("@.name")
+    assert why("$$[?((@.a))]").contains("groups") && why("$$[::0]").contains("1 or more") && why("$$[?(@.a").contains(")")
+    assert why("$$..").contains("name") && why("$$.a é").contains("é")
+    let r = try parse_path("a")?.find("<html>")
+    assert r is .Err(e) && e.why.contains("not JSON")
+}
+
+test "the filter shows one value alone and many as a list" {
+    assert filter_json(SHOP, "$$.meta.n")?.0 == "\"top\""
+    assert filter_json(SHOP, "$$..price")?.0 == "[\n  5,\n  12.50,\n  30\n]"
+    assert (try filter_json(SHOP, "$$.nope")) is .Err(_)
+    assert plain("\"a\\nb\"") == "a\nb" && plain("12.50") == "12.50" && plain("null") == "null"
+}
+
+test "a filter that repeats a large response is cut" {
+    let text: str = "1"
+    for _ in 0..100u64 { text = "[$text,\"${"0123456789".replace("0", "0123456789012345678901234567890123456789")}\"]" }
+    let big = "["
+    for i in 0..400u64 { if i > 0 { big.push(",") }; big.push(text) }
+    big.push("]")
+    let got = parse_path("$$..*")?.find(big)?
+    assert got.cut && !got.values.is_empty()
+}
+
+test "a search that would never end stops" {
+    let text: str = "1"
+    for _ in 0..60u64 { text = "[$text,2]" }
+    assert parse_path("$$..*..*..*..*..*..*..zzz")?.find(text)?.cut
+}

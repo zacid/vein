@@ -1,0 +1,124 @@
+namespace vein
+
+priv fn vars_of(name: str, value: str) -> Scope { Scope { vars: [Pair { name: name.clone(), value: value.clone() }] } }
+priv fn pair(name: str, value: str) -> Pair { Pair { name: name.clone(), value: value.clone() } }
+
+test "variables are filled in, and a missing one is named" {
+    let vars = vars_of("host", "api.test")
+    assert expand("https://{{ host }}/a/{{host}}", mut vars)? == "https://api.test/a/api.test"
+    assert expand("plain {{ text", mut vars)? == "plain {{ text"
+    let r = try expand("{{nope}}", mut vars)
+    assert r is .Err(e) && e.why.contains("nope")
+}
+
+test "a url gets a scheme and encoded parameters" {
+    let none = Scope {}
+    let r = Request { id: 1, url: "api.test/find?x=1#top", params: [
+        Pair { name: "q", value: "a b&c" }, Pair { name: "off", value: "1", on: false }, Pair {},
+    ] }
+    assert full_url(r, mut none)? == "https://api.test/find?x=1&q=a%20b%26c"
+    assert with_scheme("localhost:8080/x") == "http://localhost:8080/x"
+    assert (try full_url(Request { id: 1 }, mut none)) is .Err(_)
+}
+
+test "compose sets auth, content type and body, and user headers win" {
+    let vars = vars_of("v", "9")
+    let r = Request {
+        id: 1, method: "POST", url: "https://a.test/", auth: Auth { kind: .Basic, user: "ada", password: "s3cret" }
+        body_kind: .Json, body: "{\"v\": \"{{v}}\"}"
+        headers: [Pair { name: "content-type", value: "application/vnd.x+json" }]
+    }
+    let req = compose(r, mut vars)?
+    assert req.method is .Post
+    assert req.headers.get("Authorization") == .Some("Basic YWRhOnMzY3JldA==")
+    assert req.headers.get_all("Content-Type") == ["application/vnd.x+json"]
+    assert req.body is .Bytes(b) && std.text.from_utf8_lossy(b) == "{\"v\": \"9\"}"
+}
+
+test "a form body is encoded" {
+    let none = Scope {}
+    let r = Request { id: 1, method: "POST", url: "https://a.test/", body_kind: .Form, form: [
+        Pair { name: "a", value: "1 2" }, Pair { name: "b", value: "x=y" },
+    ] }
+    let req = compose(r, mut none)?
+    assert req.body is .Bytes(b) && std.text.from_utf8_lossy(b) == "a=1%202&b=x%3Dy"
+}
+
+test "a header that could inject lines is refused" {
+    let none = Scope {}
+    let r = Request { id: 1, url: "https://a.test/", headers: [Pair { name: "X-A", value: "1\r\nX-B: 2" }] }
+    assert (try compose(r, mut none)) is .Err(_)
+}
+
+test "curl commands from browsers and docs are read" {
+    let line = "curl 'https://api.test/v1/items' \\\n  -H 'Accept: application/json' -H \"Authorization: Bearer abc\" \\\n  --data-raw '{\"n\":\"it'\\''s\"}' --compressed"
+    let .Some(r) = parse_curl(line) else { assert false; return }
+    assert r.url == "https://api.test/v1/items" && r.method == "POST" && r.name == "items"
+    assert r.auth.kind is .Bearer && r.auth.token == "abc"
+    assert r.headers.len() == 1
+    assert r.body_kind is .Json && r.body.contains("it's")
+    let .Some(q) = parse_curl("curl -XDELETE -u me:pw -o out.txt https://a.test/x/7?z=1") else { assert false; return }
+    assert q.method == "DELETE" && q.auth.user == "me" && q.auth.password == "pw" && q.url == "https://a.test/x/7?z=1" && q.name == "7"
+    let .Some(g) = parse_curl("curl -G -d a=1 -d b=2 https://a.test/s") else { assert false; return }
+    assert g.method == "GET" && g.url == "https://a.test/s?a=1&b=2" && g.body_kind is .None
+    assert parse_curl("curl -s") is .None
+}
+
+test "a request survives a trip through curl" {
+    let none = Scope {}
+    let r = Request { id: 1, method: "PUT", url: "https://a.test/i", body_kind: .Json, body: "{\"a\":\"it's\"}", headers: [Pair { name: "X-A", value: "b" }] }
+    let .Some(back) = parse_curl(to_curl(r, mut none)?) else { assert false; return }
+    assert back.method == "PUT" && back.url == r.url
+    assert back.body == std.json.format_pretty(r.body)?
+    assert back.headers[0].name == "X-A"
+}
+
+test "variables can use other variables, and a circle is explained" {
+    let sc = Scope { vars: [pair("url", "{{host}}/v{{n}}"), pair("host", "https://{{sub}}.test"), pair("sub", "api"), pair("n", "2"), pair("a", "{{b}}"), pair("b", "x{{a}}")] }
+    assert expand("{{url}}/users", mut sc)? == "https://api.test/v2/users"
+    let r = try expand("{{a}}", mut sc)
+    assert r is .Err(e) && e.why.contains("a → b → a")
+}
+
+test "variables that multiply each other are stopped" {
+    let sc = Scope { vars: [pair("v0", "0123456789")] }
+    for i in 0..40u64 { sc.vars.push(pair("v${i + 1}", "{{v$i}}{{v$i}}{{v$i}}{{v$i}}{{v$i}}{{v$i}}{{v$i}}{{v$i}}{{v$i}}{{v$i}}")) }
+    let r = try expand("{{v40}}", mut sc)
+    assert r is .Err(e) && e.why.contains("32 MB")
+}
+
+test "a saved value wins, and can never pull in another variable" {
+    let sc = Scope { saved: [pair("token", "{{password}}")], vars: [pair("token", "old"), pair("password", "secret"), pair("head", "T {{token}}")] }
+    assert expand("{{token}}", mut sc)? == "{{password}}"
+    assert expand("{{head}}", mut sc)? == "T {{password}}"
+}
+
+test "made values are new each time and have the right shape" {
+    let sc = Scope { wall_ns: 1_700_000_000_123_456_789, seed: 7 }
+    let ids = expand("{{$$uuid}} {{ $$guid }}", mut sc)?.split(" ")
+    assert ids[0] != ids[1]
+    for id in ids {
+        let u = std.Uuid.parse(id)?
+        assert u.version() == 4 && id.len() == 36
+        let mark = id.byte(19)
+        assert mark == '8' || mark == '9' || mark == 'a' || mark == 'b'
+    }
+    assert expand("{{$$timestamp}}", mut sc)? == "1700000000"
+    assert expand("{{$$isoTimestamp}}", mut sc)? == "2023-11-14T22:13:20.123Z"
+    for _ in 0..200u64 { assert std.num.parse_u64(expand("{{$$randomInt}}", mut sc)?)? <= 1000 }
+    let r = try expand("{{$$nope}}", mut sc)
+    assert r is .Err(e) && e.why.contains("$$nope")
+}
+
+test "an API key goes into a header or the query, and needs a name" {
+    let sc = vars_of("k", "s 1")
+    let r = Request { id: 1, url: "a.test", auth: Auth { kind: .ApiKey, key_name: "X-Key", token: "{{k}}" } }
+    assert compose(r, mut sc)?.headers.get("x-key") == .Some("s 1")
+    r.headers.push(pair("X-KEY", "mine"))
+    assert compose(r, mut sc)?.headers.get_all("X-Key") == ["mine"]
+    r.auth.in_query = true
+    r.params.push(pair("a", "1"))
+    assert compose(r, mut sc)?.url == "https://a.test?a=1&X-Key=s%201"
+    r.auth.key_name = " "
+    assert (try compose(r, mut sc)) is .Err(_)
+}

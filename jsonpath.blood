@@ -1,0 +1,338 @@
+/// Finds values in JSON with a JSONPath, such as `$.users[?(@.age > 30)].name`. It serves the
+/// response filter, and the rules that save a value from a response.
+///
+/// It knows names, `*`, `..`, indexes from both ends, slices, lists of these, and filters with
+/// `==`, `!=`, `<`, `<=`, `>`, `>=`, `!`, `&&` and `||`. The leading `$` is optional.
+namespace vein
+
+/// Why a path cannot be used, in words for the user.
+pub struct BadPath { pub why: str }
+
+priv enum Pick {
+    All
+    Name(str)
+    Index(i64)
+    Slice { from: Option<i64>, to: Option<i64>, by: i64 }
+    /// Groups of tests: one group must hold as a whole.
+    Filter(Vec<Vec<Test>>)
+}
+
+/// One part of a path. `deep` also looks in everything below.
+priv struct Step { deep: bool = false, picks: Vec<Pick> = [] }
+
+/// The value of a path from the item under test, or a value written in the filter as raw JSON.
+priv struct Side { path: Vec<Step> = [], raw: str = "" }
+
+/// Without `op`, the test asks if `left` exists.
+priv struct Test { negate: bool, left: Side, op: str = "", right: Side }
+
+pub struct Path {
+    priv steps: Vec<Step>
+    /// It can only find one value.
+    pub single: bool
+}
+
+pub struct Found {
+    /// The raw JSON of each value.
+    pub values: Vec<str> = []
+    /// There were more values than Vein shows.
+    pub cut: bool = false
+    priv size: u64 = 0
+    /// Values looked at.
+    priv seen: u64 = 0
+}
+
+/// The most text that a filter returns.
+priv const MAX_FOUND: u64 = 4_194_304
+/// The most values that one search looks at. `$..*..*..*` would otherwise never end.
+priv const MAX_SEEN: u64 = 20_000_000
+
+priv struct Reader { text: str, at: u64 = 0 }
+
+priv fn Reader.peek(r: Reader) -> u8 { if r.at < r.text.len() { r.text.byte(r.at) } else { 0 } }
+priv fn Reader.skip(mut r: Reader) { while r.peek() == ' ' { r.at += 1 } }
+
+/// Takes `word` when it comes next.
+priv fn Reader.take(mut r: Reader, word: str) -> bool {
+    let left: view str = r.text[r.at..]
+    if !left.starts_with(word) { return false }
+    r.at += word.len()
+    true
+}
+
+priv fn Reader.bad(r: Reader, what: str) -> BadPath {
+    if r.at >= r.text.len() { return BadPath { why: "The path stops too early: $what" } }
+    let rest: view str = r.text[r.text.floor_char_boundary(r.at)..]
+    BadPath { why: "The path is not right at \"$rest\": $what" }
+}
+
+priv fn name_byte(b: u8) -> bool {
+    b >= 128 || b == '_' || b == '-' || (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+priv fn Reader.name(mut r: Reader) -> str fails { BadPath } {
+    let from = r.at
+    while name_byte(r.peek()) { r.at += 1 }
+    if r.at == from { fail r.bad("a name must come here.") }
+    r.text[from..r.at].clone()
+}
+
+priv fn Reader.quoted(mut r: Reader) -> str fails { BadPath } {
+    let quote = r.peek()
+    let out = std.bytes.Bytes.new()
+    r.at += 1
+    loop {
+        if r.at >= r.text.len() { fail r.bad("a closing quote is missing.") }
+        let b = r.peek()
+        r.at += 1
+        if b == quote { break }
+        if b == '\\' && r.at < r.text.len() {
+            out.push_byte(r.peek())
+            r.at += 1
+        } else { out.push_byte(b) }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn Reader.number(mut r: Reader) -> Option<i64> {
+    let from = r.at
+    if r.peek() == '-' { r.at += 1 }
+    while r.peek() >= '0' && r.peek() <= '9' { r.at += 1 }
+    let n: Option<i64> = try std.num.parse_i64(r.text[from..r.at])
+    if n is .None { r.at = from }
+    n
+}
+
+priv fn Reader.pick(mut r: Reader) -> Pick fails { BadPath } {
+    r.skip()
+    if r.take("*") { return .All }
+    if r.peek() == '\'' || r.peek() == '"' { return .Name(r.quoted()?) }
+    if r.take("?") { return .Filter(r.filter()?) }
+    let from = r.number()
+    r.skip()
+    if !r.take(":") {
+        if from is .Some(n) { return .Index(n) }
+        fail r.bad("use a number, a quoted name, * or a filter such as ?(@.id == 1).")
+    }
+    r.skip()
+    let to = r.number()
+    r.skip()
+    let by: i64 = 1
+    if r.take(":") { r.skip(); by = r.number() ?? 1 }
+    if by < 1 { fail BadPath { why: "The step of a slice must be 1 or more." } }
+    .Slice { from, to, by }
+}
+
+priv fn Reader.steps(mut r: Reader) -> Vec<Step> fails { BadPath } {
+    let out: Vec<Step> = []
+    loop {
+        let deep = r.take("..")
+        if !deep && r.take(".") {
+            out.push(Step { picks: [if r.take("*") { Pick.All } else { Pick.Name(r.name()?) }] })
+            continue
+        }
+        if r.take("[") {
+            let picks: Vec<Pick> = [r.pick()?]
+            r.skip()
+            while r.take(",") { picks.push(r.pick()?); r.skip() }
+            if !r.take("]") { fail r.bad("a ] is missing.") }
+            out.push(Step { deep, picks })
+            continue
+        }
+        if !deep { return out }
+        out.push(Step { deep, picks: [if r.take("*") { Pick.All } else { Pick.Name(r.name()?) }] })
+    }
+}
+
+priv fn Reader.filter(mut r: Reader) -> Vec<Vec<Test>> fails { BadPath } {
+    r.skip()
+    let round = r.take("(")
+    let out: Vec<Vec<Test>> = []
+    let all: Vec<Test> = []
+    loop {
+        r.skip()
+        let negate = r.take("!")
+        r.skip()
+        if r.peek() == '(' { fail r.bad("groups in ( ) do not work here.") }
+        let rule = Test { negate, left: r.side()?, right: Side {} }
+        r.skip()
+        for op in ["==", "!=", "<=", ">=", "<", ">"] {
+            if r.take(op) { rule.op = op.clone(); r.skip(); rule.right = r.side()?; break }
+        }
+        all.push(move rule)
+        r.skip()
+        if r.take("&&") { continue }
+        out.push(std.mem.take(mut all))
+        if !r.take("||") { break }
+    }
+    if round && !r.take(")") { fail r.bad("a ) is missing.") }
+    out
+}
+
+priv fn Reader.side(mut r: Reader) -> Side fails { BadPath } {
+    if r.take("@") { return Side { path: r.steps()? } }
+    if r.peek() == '\'' || r.peek() == '"' {
+        let text = r.quoted()?
+        return Side { raw: std.json.encode(text) }
+    }
+    let from = r.at
+    while name_byte(r.peek()) || r.peek() == '.' || r.peek() == '+' { r.at += 1 }
+    let raw = r.text[from..r.at].clone()
+    if (try std.json.Doc.parse(raw)) is .Err(_) {
+        r.at = from
+        fail r.bad("use @.name, a number, a quoted text, true, false or null.")
+    }
+    Side { raw }
+}
+
+pub fn parse_path(text: str) -> Path fails { BadPath } {
+    let r = Reader { text: text.trim() }
+    let bare = !r.take("$$") && !r.text.is_empty() && r.peek() != '.' && r.peek() != '['
+    let steps: Vec<Step> = []
+    if bare { steps.push(Step { picks: [Pick.Name(r.name()?)] }) }
+    for s in move r.steps()? { steps.push(move s) }
+    if r.at < r.text.len() { fail r.bad("use . or [ to go on.") }
+    let single = true
+    for s in steps {
+        if s.deep || s.picks.len() != 1 { single = false; continue }
+        match s.picks[0] {
+            .Name(_) | .Index(_) => {}
+            _ => single = false
+        }
+    }
+    Path { steps, single }
+}
+
+priv fn raw_text(n: std.json.DocNode) -> str { std.text.from_utf8_lossy(n.raw_bytes()) }
+
+priv fn collect(n: std.json.DocNode, steps: Vec<Step>, at: u64, mut out: Found) {
+    if out.cut { return }
+    out.seen += 1
+    if out.seen > MAX_SEEN { out.cut = true; return }
+    if at == steps.len() {
+        let raw = raw_text(n)
+        out.size += raw.len()
+        if out.size > MAX_FOUND && !out.values.is_empty() { out.cut = true; return }
+        out.values.push(move raw)
+        return
+    }
+    for p in steps[at].picks { choose(n, p, steps, at, mut out) }
+    if !steps[at].deep { return }
+    if n.is_array() {
+        let it = n.elems()
+        while it.next(n) is .Some(e) { collect(e, steps, at, mut out) }
+    } else if n.is_object() {
+        let it = n.fields()
+        while it.next(n) is .Some(f) { collect(f.value, steps, at, mut out) }
+    }
+}
+
+priv fn choose(n: std.json.DocNode, p: Pick, steps: Vec<Step>, at: u64, mut out: Found) {
+    match p {
+        .Name(name) => if n.is_object() && n.get(name) is .Some(v) { collect(v, steps, at + 1, mut out) }
+        .Index(i) => if n.is_array() {
+            let len = n.len().to_i64()
+            let k = if i < 0 { len + i } else { i }
+            if k >= 0 && k < len && n.at(k.to_u64()) is .Some(v) { collect(v, steps, at + 1, mut out) }
+        }
+        .Slice { from, to, by } => if n.is_array() {
+            let len = n.len().to_i64()
+            let a = from ?? 0
+            let b = to ?? len
+            if a < 0 { a = std.num.max(len + a, 0) }
+            if b < 0 { b = len + b }
+            let it = n.elems()
+            let k: i64 = 0
+            while it.next(n) is .Some(e) {
+                if k >= a && k < b && (k - a) % by == 0 { collect(e, steps, at + 1, mut out) }
+                k += 1
+            }
+        }
+        .All | .Filter(_) => {
+            if n.is_array() {
+                let it = n.elems()
+                while it.next(n) is .Some(e) { if holds(p, e) { collect(e, steps, at + 1, mut out) } }
+            } else if n.is_object() {
+                let it = n.fields()
+                while it.next(n) is .Some(f) { if holds(p, f.value) { collect(f.value, steps, at + 1, mut out) } }
+            }
+        }
+    }
+}
+
+priv fn holds(p: Pick, n: std.json.DocNode) -> bool {
+    let .Filter(groups) = p else { return true }
+    for all in groups {
+        let ok = true
+        for t in all { if t.passes(n) == t.negate { ok = false; break } }
+        if ok { return true }
+    }
+    false
+}
+
+/// The raw JSON of a side, or `.None` when its path finds nothing.
+priv fn Side.value(s: Side, n: std.json.DocNode) -> Option<str> {
+    if !s.raw.is_empty() { return .Some(s.raw.clone()) }
+    let got = Found {}
+    collect(n, s.path, 0, mut got)
+    if got.values.is_empty() { .None } else { .Some(got.values[0].clone()) }
+}
+
+priv fn Test.passes(t: Test, n: std.json.DocNode) -> bool {
+    let left = t.left.value(n)
+    if t.op.is_empty() { return left is .Some(_) }
+    let right = t.right.value(n)
+    let .Some(a) = left else { return if t.op == "!=" { right is .Some(_) } else { t.op == "==" && right is .None } }
+    let .Some(b) = right else { return t.op == "!=" }
+    let x: Option<f64> = try std.num.parse_f64(a)
+    let y: Option<f64> = try std.num.parse_f64(b)
+    if x is .Some(p) && y is .Some(q) {
+        // Large whole numbers do not fit in an f64, so equal text decides first.
+        return match t.op {
+            "==" => a == b || (p == q && !is_large(p))
+            "!=" => a != b && (p != q || is_large(p))
+            "<" => p < q
+            "<=" => p <= q
+            ">" => p > q
+            _ => p >= q
+        }
+    }
+    let texts = a.starts_with("\"") && b.starts_with("\"")
+    let u = plain(a)
+    let v = plain(b)
+    match t.op {
+        "==" => a.starts_with("\"") == b.starts_with("\"") && u == v
+        "!=" => a.starts_with("\"") != b.starts_with("\"") || u != v
+        "<" => texts && u < v
+        "<=" => texts && !(v < u)
+        ">" => texts && v < u
+        _ => texts && !(u < v)
+    }
+}
+
+priv fn is_large(x: f64) -> bool { x > 9_007_199_254_740_992.0 || x < -9_007_199_254_740_992.0 }
+
+/// Every value that `p` finds in `text`.
+pub fn Path.find(p: Path, text: str) -> Found fails { BadPath } {
+    let out = Found {}
+    match try std.json.Doc.parse(text) {
+        .Err(_) => fail BadPath { why: "The response is not JSON." }
+        .Ok(doc) => collect(doc.root(), p.steps, 0, mut out)
+    }
+    out
+}
+
+/// A value as a person writes it: a text loses its quotes, the rest stays as it is.
+pub fn plain(raw: str) -> str {
+    if !raw.starts_with("\"") { return raw.clone() }
+    std.json.decode<str>(raw) ?? raw.clone()
+}
+
+/// What the filter shows: one value as it is, or a list.
+pub fn filter_json(text: str, path: str) -> (str, bool) fails { BadPath } {
+    let p = parse_path(path)?
+    let got = p.find(text)?
+    if got.values.is_empty() { fail BadPath { why: "Nothing in the response matches this path." } }
+    let raw = if p.single { got.values[0].clone() } else { "[${std.text.join(got.values, ",")}]" }
+    (std.json.format_pretty(raw) ?? raw, got.cut)
+}

@@ -1,0 +1,68 @@
+namespace vein
+
+priv fn job(url: str, cookies: Vec<Cookie>) -> Job {
+    Job { job: 1, request: 1, method: "GET", req: http.ClientRequest.get(url), cookies: cookies.clone() }
+}
+
+/// A page that sends the client on to `to`, and sets a cookie.
+priv fn sends_on(path: str, status: u16, to: str, cookie: str) needs { http.ClientStubCtrl } {
+    let h = http.ClientHeaders.new()
+    let _ = try h.set("Location", to)
+    let _ = try h.set("Set-Cookie", cookie)
+    http.ClientStubCtrl.add_route(http.StubRoute.ok(.Get, http.StubMatch.Exact { path: path.clone() }, status, h, []))
+}
+
+test "perform returns pretty json, and explains failures" {
+    provide { std.sys.Clock.Live, http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/a", 200, "{\"a\":1}")
+        let r = perform(job("https://t.test/a", []))
+        assert r.status == 200 && r.json && r.text.contains("\"a\": 1") && r.size == 7 && r.method == "GET" && r.url == "https://t.test/a"
+        let bad = perform(job("https://t.test/none", []))
+        assert !bad.error.is_empty()
+    }
+}
+
+test "cookies travel through redirects, each to its own site" {
+    provide { std.sys.Clock.Live, http.Client.Stub(.empty()) } {
+        sends_on("/login", 302, "/home", "sid=1; Path=/")
+        sends_on("/home", 302, "https://other.test/end", "seen=2; Path=/")
+        http.ClientStubCtrl.on_get("/end", 200, "done")
+        let r = perform(job("https://t.test/login", [Cookie { name: "old", value: "0", domain: "t.test" }]))
+        assert r.status == 200 && r.text == "done" && r.url == "https://other.test/end" && r.cookies.len() == 2
+        let sent = http.ClientStubCtrl.requests()
+        assert sent[0].headers.get("Cookie") == .Some("old=0")
+        assert sent[1].headers.get("Cookie") == .Some("old=0; sid=1")
+        assert sent[2].headers.get("Cookie") is .None
+    }
+}
+
+test "a written Cookie header wins, and never goes to another site" {
+    provide { std.sys.Clock.Live, http.Client.Stub(.empty()) } {
+        sends_on("/a", 302, "https://other.test/end", "x=1")
+        http.ClientStubCtrl.on_get("/end", 200, "done")
+        let j = job("https://t.test/a", [Cookie { name: "old", value: "0", domain: "t.test" }])
+        j.req.headers.set("Cookie", "mine=1")?
+        let _ = perform(move j)
+        let sent = http.ClientStubCtrl.requests()
+        assert sent[0].headers.get("Cookie") == .Some("mine=1") && sent[1].headers.get("Cookie") is .None
+    }
+}
+
+test "a redirect without an end stops" {
+    provide { std.sys.Clock.Live, http.Client.Stub(.empty()) } {
+        sends_on("/a", 302, "/a", "x=1")
+        let r = perform(job("https://t.test/a", []))
+        assert r.error.contains("more than 10") && http.ClientStubCtrl.request_count() == 11 && r.cookies.len() == 11
+    }
+}
+
+test "values come out of the body and the headers" {
+    let r = Reply { text: "{\"data\":{\"token\":\"a\\\"b\",\"n\":5}}", headers: [Pair { name: "ETag", value: "e1" }] }
+    assert saved_value("$$.data.token", r)? == "a\"b" && saved_value(" data.n ", r)? == "5" && saved_value("Header: etag", r)? == "e1"
+    for rule in ["", "$$.nope", "header:X", "$$["] { assert (try saved_value(rule, r)) is .Err(_) }
+    let all: Vec<Saved> = []
+    put_saved(mut all, "Dev", "t", "1")
+    put_saved(mut all, "Live", "t", "2")
+    put_saved(mut all, "Dev", "t", "3")
+    assert all == [Saved { env: "Dev", name: "t", value: "3" }, Saved { env: "Live", name: "t", value: "2" }]
+}

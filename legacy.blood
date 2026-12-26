@@ -1,0 +1,56 @@
+/// Reads the single `workspace.json` of Vein 0.1.
+namespace vein
+
+@derive(std.Json)
+priv enum OldAuth { None, Bearer, Basic }
+
+@derive(std.Json)
+priv struct OldRequest {
+    id: u64 = 0
+    name: str = "New request"
+    method: str = "GET"
+    url: str = ""
+    params: Vec<Pair> = []
+    headers: Vec<Pair> = []
+    auth: OldAuth = .None
+    token: str = ""
+    user: str = ""
+    password: str = ""
+    body_kind: BodyKind = .None
+    body: str = ""
+    form: Vec<Pair> = []
+}
+
+@derive(std.Json)
+priv struct OldCollection { name: str, open: bool = true, requests: Vec<OldRequest> = [] }
+
+@derive(std.Json)
+priv struct OldEnvironment { name: str, vars: Vec<Pair> = [] }
+
+@derive(std.Json)
+priv struct OldWorkspace {
+    collections: Vec<OldCollection> = []
+    environments: Vec<OldEnvironment> = []
+    active_env: u64 = 0
+    light: bool = false
+}
+
+pub fn parse_old(text: str) -> Workspace fails { std.json.Bad } {
+    let old = std.json.decode<OldWorkspace>(text)?
+    let w = Workspace { light: old.light }
+    for e in old.environments { w.environments.push(Environment { name: e.name.clone(), vars: e.vars.clone() }) }
+    if old.active_env <= w.environments.len() { w.active_env = old.active_env }
+    for c in old.collections {
+        let at = w.add_folder(0, Folder { id: 0, name: c.name.clone(), open: c.open })
+        for r in c.requests {
+            let kind: AuthKind = match r.auth { .None => .None, .Bearer => .Bearer, .Basic => .Basic }
+            let _ = w.add(at, Request {
+                id: 0, name: r.name.clone(), method: r.method.clone(), url: r.url.clone()
+                params: r.params.clone(), headers: r.headers.clone()
+                auth: Auth { kind, token: r.token.clone(), user: r.user.clone(), password: r.password.clone() }
+                body_kind: r.body_kind, body: r.body.clone(), form: r.form.clone()
+            })
+        }
+    }
+    w
+}

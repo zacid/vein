@@ -1,0 +1,153 @@
+/// Reads Postman collections (2.0 and 2.1) and Postman environments.
+namespace vein
+
+priv fn read_postman(root: std.json.DocNode, mut im: Import) {
+    let name: str = if root.get("info") is .Some(i) { word(i, "name") } else { "" }
+    let auth = postman_auth(root, mut im)
+    let home = im.ws.add_folder(0, Folder { id: 0, name: or_name(name, "Postman"), vars: rows_of(root, "variable"), auth })
+    postman_scripts(root, mut im)
+    postman_items(root, home, mut im)
+}
+
+priv fn read_postman_environment(root: std.json.DocNode, mut im: Import) {
+    im.ws.environments.push(Environment { name: or_name(word(root, "name"), "Postman"), vars: rows_of(root, "values") })
+}
+
+priv fn postman_scripts(n: std.json.DocNode, mut im: Import) {
+    let .Some(events) = n.get("event") else { return }
+    if !events.is_array() { return }
+    let it = events.elems()
+    while it.next(events) is .Some(e) {
+        let .Some(s) = e.get("script") else { continue }
+        // Postman often writes an empty script.
+        if !joined(s, "exec", "").trim().is_empty() { im.note("A script was left out, because Vein has no scripts") }
+    }
+}
+
+priv fn postman_items(n: std.json.DocNode, home: u64, mut im: Import) {
+    let .Some(list) = n.get("item") else { return }
+    if !list.is_array() { return }
+    let it = list.elems()
+    while it.next(list) is .Some(e) {
+        postman_scripts(e, mut im)
+        if e.get("request") is .Some(r) {
+            postman_request(e, r, home, mut im)
+        } else if e.get("item") is .Some(_) {
+            let auth = postman_auth(e, mut im)
+            let id = im.ws.add_folder(home, Folder { id: 0, name: or_name(word(e, "name"), "Folder"), auth })
+            postman_items(e, id, mut im)
+        }
+    }
+}
+
+priv fn postman_request(e: std.json.DocNode, q: std.json.DocNode, home: u64, mut im: Import) {
+    let r = Request { id: 0, name: word(e, "name") }
+    if q.as_str() is .Some(url) {
+        r.url = url
+        split_query(mut r)
+    } else {
+        if method_name(word(q, "method")) is .Some(m) { r.method = m } else { im.note("The method ${word(q, "method")} became GET") }
+        r.headers = rows_of(q, "header")
+        postman_url(q, mut r)
+        r.auth = postman_auth(q, mut im)
+        postman_body(q, mut r, mut im)
+    }
+    if r.name.is_empty() { r.name = name_from_url(r.url) }
+    let _ = im.ws.add(home, move r)
+}
+
+/// A field that is a text or a list of texts.
+priv fn joined(n: std.json.DocNode, key: str, with: str) -> str {
+    let .Some(v) = n.get(key) else { return "" }
+    if !v.is_array() { return spelled(v) }
+    let parts: Vec<str> = []
+    let it = v.elems()
+    while it.next(v) is .Some(p) { parts.push(if p.is_object() { word(p, "value") } else { spelled(p) }) }
+    std.text.join(parts, with)
+}
+
+priv fn postman_url(q: std.json.DocNode, mut r: Request) {
+    let .Some(u) = q.get("url") else { return }
+    if u.as_str() is .Some(text) {
+        r.url = text
+        split_query(mut r)
+        r.url = fill_path(r.url, [])
+        return
+    }
+    r.url = word(u, "raw")
+    if r.url.is_empty() {
+        let scheme = word(u, "protocol")
+        let port = word(u, "port")
+        r.url = joined(u, "host", ".")
+        if !scheme.is_empty() { r.url = "$scheme://${r.url}" }
+        if !port.is_empty() { r.url = "${r.url}:$port" }
+        let path = joined(u, "path", "/")
+        if !path.is_empty() { r.url = "${r.url}/$path" }
+    }
+    split_query(mut r)
+    // The list also has the rows that are off, so it is better than the text.
+    let rows = rows_of(u, "query")
+    if !rows.is_empty() { r.params = move rows }
+    r.url = fill_path(r.url, rows_of(u, "variable"))
+}
+
+priv fn postman_body(q: std.json.DocNode, mut r: Request, mut im: Import) {
+    let .Some(b) = q.get("body") else { return }
+    if truth(b, "disabled") { return }
+    match word(b, "mode") {
+        "raw" => {
+            r.body = word(b, "raw")
+            if r.body.is_empty() { return }
+            let kind: str = ""
+            if b.get("options") is .Some(o) && o.get("raw") is .Some(w) { kind = word(w, "language") }
+            for h in r.headers { if h.name.lower() == "content-type" && h.value.contains("json") { kind = "json" } }
+            // Version 2.0 does not say what a body is.
+            if kind.is_empty() && (try std.json.Doc.parse(r.body)) is .Ok(_) { kind = "json" }
+            r.body_kind = if kind == "json" { .Json } else { .Text }
+            if kind == "xml" { put_content_type(mut r, "application/xml") }
+            if kind == "html" { put_content_type(mut r, "text/html") }
+            if kind == "javascript" { put_content_type(mut r, "application/javascript") }
+        }
+        "urlencoded" => { r.body_kind = .Form; r.form = rows_of(b, "urlencoded") }
+        "formdata" => {
+            r.body_kind = .Form
+            r.form = rows_of(b, "formdata")
+            im.note("A multipart form became a simple form. Vein cannot send files yet")
+        }
+        "graphql" => if b.get("graphql") is .Some(g) {
+            let vars = word(g, "variables").trim()
+            if (try std.json.Doc.parse(vars)) is .Err(_) { vars = "{}" }
+            let raw = "{\"query\":${std.json.encode(word(g, "query"))},\"variables\":$vars}"
+            r.body_kind = .Json
+            r.body = std.json.format_pretty(raw) ?? raw
+        }
+        "file" => im.note("A file body was left out. Vein cannot send files yet")
+        _ => {}
+    }
+}
+
+/// A value inside an auth block. Version 2.1 has a list of rows, and 2.0 has fields.
+priv fn auth_word(a: std.json.DocNode, kind: str, key: str) -> str {
+    let .Some(v) = a.get(kind) else { return "" }
+    if v.is_object() { return word(v, key) }
+    for p in rows_of(a, kind) { if p.name == key { return p.value.clone() } }
+    ""
+}
+
+priv fn postman_auth(n: std.json.DocNode, mut im: Import) -> Auth {
+    let .Some(a) = n.get("auth") else { return Auth {} }
+    let kind = word(a, "type")
+    match kind {
+        "bearer" => Auth { kind: .Bearer, token: auth_word(a, kind, "token") }
+        "basic" => Auth { kind: .Basic, user: auth_word(a, kind, "username"), password: auth_word(a, kind, "password") }
+        "apikey" => Auth {
+            kind: .ApiKey, key_name: auth_word(a, kind, "key"), token: auth_word(a, kind, "value"), in_query: auth_word(a, kind, "in") == "query"
+        }
+        "noauth" => Auth { kind: .None }
+        "" => Auth {}
+        _ => {
+            im.note("Vein cannot sign in with \"$kind\". Set the auth by hand")
+            Auth { kind: .None }
+        }
+    }
+}

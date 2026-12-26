@@ -1,0 +1,247 @@
+/// Reads Insomnia exports: version 4 (JSON, a flat list) and version 5 (YAML, a tree).
+namespace vein
+
+@derive(Copy)
+priv struct Sorted { key: f64, at: u64 }
+
+/// The places of the keys in the order that Insomnia shows them.
+priv fn in_order(keys: Vec<f64>) -> Vec<u64> {
+    let all: Vec<Sorted> = []
+    for k in keys { all.push(Sorted { key: k, at: all.len() }) }
+    all.sort_by { a, b => if a.key < b.key { .Less } else if a.key > b.key { .Greater } else if a.at < b.at { .Less } else { .Greater } }
+    let out: Vec<u64> = []
+    for s in all { out.push(s.at) }
+    out
+}
+
+priv fn sort_key(n: std.json.DocNode, key: str) -> f64 { if n.get(key) is .Some(v) { v.as_f64() ?? 0.0 } else { 0.0 } }
+
+priv fn read_insomnia_4(root: std.json.DocNode, mut im: Import) {
+    let .Some(list) = root.get("resources") else { return }
+    if !list.is_array() { return }
+    let keys: Vec<f64> = []
+    let it = list.elems()
+    while it.next(list) is .Some(e) { keys.push(sort_key(e, "metaSortKey")) }
+    let order = in_order(keys)
+    let ids: Map<str, u64> = Map.new()
+    // Parents can come after their children, so go on until nothing new fits.
+    loop {
+        let before = ids.len()
+        for at in order {
+            let .Some(e) = list.at(at) else { continue }
+            if ids.contains(word(e, "_id")) { continue }
+            let kind = word(e, "_type")
+            let parent = ids.lookup(word(e, "parentId")) ?? 0
+            if kind == "workspace" {
+                ids.insert(word(e, "_id"), im.ws.add_folder(0, Folder { id: 0, name: or_name(word(e, "name"), "Insomnia") }))
+            } else if kind == "request_group" && parent != 0 {
+                ids.insert(word(e, "_id"), insomnia_folder(e, parent, mut im))
+            }
+        }
+        if ids.len() == before { break }
+    }
+    let bases: Vec<str> = []
+    for at in order {
+        let .Some(e) = list.at(at) else { continue }
+        let kind = word(e, "_type")
+        let parent = ids.lookup(word(e, "parentId")) ?? 0
+        if kind == "request" {
+            if parent != 0 { insomnia_request(e, parent, mut im) } else { im.note("A request without a folder was left out") }
+        } else if kind == "environment" && parent != 0 {
+            // The base environment holds for the whole collection.
+            bases.push(word(e, "_id"))
+            let vars = insomnia_vars(e, "data", mut im)
+            if im.ws.find_folder(parent) is .Some(i) { im.ws.folders[i].vars = move vars }
+        } else if kind == "grpc_request" || kind == "websocket_request" || kind == "socketio_request" {
+            im.note("A gRPC or WebSocket request was left out")
+        }
+    }
+    for at in order {
+        let .Some(e) = list.at(at) else { continue }
+        if word(e, "_type") != "environment" || !bases.contains(word(e, "parentId")) { continue }
+        let vars = insomnia_vars(e, "data", mut im)
+        im.ws.environments.push(Environment { name: or_name(word(e, "name"), "Insomnia"), vars })
+    }
+}
+
+priv fn read_insomnia_5(root: std.json.DocNode, mut im: Import) fails { BadImport } {
+    let kind = word(root, "type")
+    if !kind.starts_with("collection.") && !kind.starts_with("spec.") && !kind.starts_with("environment.") {
+        fail BadImport { why: "This Insomnia file holds no requests." }
+    }
+    let name = or_name(word(root, "name"), "Insomnia")
+    let home: u64 = 0
+    if root.get("collection") is .Some(list) {
+        home = im.ws.add_folder(0, Folder { id: 0, name: name.clone() })
+        insomnia_children(list, home, mut im)
+    }
+    let .Some(base) = root.get("environments") else { return }
+    let vars = insomnia_vars(base, "data", mut im)
+    if im.ws.find_folder(home) is .Some(i) { im.ws.folders[i].vars = move vars } else {
+        im.ws.environments.push(Environment { name: or_name(word(base, "name"), name), vars })
+    }
+    let .Some(subs) = base.get("subEnvironments") else { return }
+    if !subs.is_array() { return }
+    let it = subs.elems()
+    while it.next(subs) is .Some(e) {
+        let own = insomnia_vars(e, "data", mut im)
+        im.ws.environments.push(Environment { name: or_name(word(e, "name"), "Insomnia"), vars: own })
+    }
+}
+
+priv fn insomnia_children(list: std.json.DocNode, home: u64, mut im: Import) {
+    if !list.is_array() { return }
+    let keys: Vec<f64> = []
+    let it = list.elems()
+    while it.next(list) is .Some(e) { keys.push(if e.get("meta") is .Some(m) { sort_key(m, "sortKey") } else { 0.0 }) }
+    for at in in_order(keys) {
+        let .Some(e) = list.at(at) else { continue }
+        if e.get("children") is .Some(kids) {
+            let id = insomnia_folder(e, home, mut im)
+            insomnia_children(kids, id, mut im)
+        } else if e.get("method") is .Some(_) {
+            insomnia_request(e, home, mut im)
+        } else if e.get("url") is .Some(_) {
+            im.note("A gRPC or WebSocket request was left out")
+        } else {
+            // An empty folder has no `children` in some versions.
+            let _ = insomnia_folder(e, home, mut im)
+        }
+    }
+}
+
+priv fn insomnia_folder(e: std.json.DocNode, parent: u64, mut im: Import) -> u64 {
+    insomnia_scripts(e, mut im)
+    let vars = insomnia_vars(e, "environment", mut im)
+    let auth = insomnia_auth(e, mut im)
+    im.ws.add_folder(parent, Folder { id: 0, name: or_name(word(e, "name"), "Folder"), vars, auth })
+}
+
+priv fn insomnia_scripts(e: std.json.DocNode, mut im: Import) {
+    let texts: Vec<str> = [word(e, "preRequestScript"), word(e, "afterResponseScript")]
+    if e.get("scripts") is .Some(s) { texts.push(word(s, "preRequest")); texts.push(word(s, "afterResponse")) }
+    for t in texts { if !t.trim().is_empty() { im.note("A script was left out, because Vein has no scripts") } }
+}
+
+/// Insomnia allows objects in objects. `{ user: { id: 1 } }` becomes the variable `user.id`.
+priv fn insomnia_vars(n: std.json.DocNode, key: str, mut im: Import) -> Vec<Pair> {
+    let out: Vec<Pair> = []
+    if n.get(key) is .Some(data) { flatten(data, "", mut out, mut im) }
+    out
+}
+
+priv fn flatten(n: std.json.DocNode, prefix: str, mut out: Vec<Pair>, mut im: Import) {
+    if !n.is_object() { return }
+    let it = n.fields()
+    while it.next(n) is .Some(f) {
+        let name = if prefix.is_empty() { f.key_str() } else { "$prefix.${f.key_str()}" }
+        if f.value.is_object() { flatten(f.value, name, mut out, mut im); continue }
+        let value = if f.value.is_array() { raw_text(f.value) } else { insomnia_text(spelled(f.value), mut im) }
+        out.push(Pair { name, value })
+    }
+}
+
+/// Turns Insomnia's templates into Vein's: `{{ _.host }}` becomes `{{host}}`.
+priv fn insomnia_text(text: str, mut im: Import) -> str {
+    let out: str = ""
+    let at: u64 = 0
+    while at < text.len() {
+        let a = text.find_from("{{", at) ?? text.len()
+        let b = text.find_from("{%", at) ?? text.len()
+        let open = std.num.min(a, b)
+        if open == text.len() { break }
+        let .Ok(close) = (try text.find_from(if a < b { "}}" } else { "%}" }, open + 2)) else { break }
+        let before: view str = text[at..open]
+        out.push(before)
+        let inner = text[open + 2..close].trim()
+        let whole = text[open..close + 2].clone()
+        if a < b {
+            if inner.starts_with("_.") { inner = inner[2..].clone() } else if inner.starts_with("_['") && inner.ends_with("']") {
+                inner = inner[3..inner.len() - 2].clone()
+            }
+            if inner.contains("|") || inner.contains("(") { im.note("A template was not changed: $whole") }
+            out.push("{{$inner}}")
+        } else if inner.starts_with("uuid") {
+            out.push("{{$$uuid}}")
+        } else if inner.starts_with("now") && inner.contains("iso-8601") {
+            out.push("{{$$isoTimestamp}}")
+        } else if inner.starts_with("now") && inner.contains("unix") {
+            out.push("{{$$timestamp}}")
+        } else {
+            im.note("A template was not changed: $whole")
+            out.push(whole)
+        }
+        at = close + 2
+    }
+    let rest: view str = text[at..]
+    out.push(rest)
+    out
+}
+
+priv fn insomnia_rows(n: std.json.DocNode, key: str, mut im: Import) -> Vec<Pair> {
+    let out = rows_of(n, key)
+    for i in 0..out.len() {
+        out[i].name = insomnia_text(out[i].name, mut im)
+        out[i].value = insomnia_text(out[i].value, mut im)
+    }
+    out
+}
+
+priv fn insomnia_request(e: std.json.DocNode, home: u64, mut im: Import) {
+    insomnia_scripts(e, mut im)
+    let r = Request { id: 0, name: word(e, "name"), headers: insomnia_rows(e, "headers", mut im) }
+    if method_name(word(e, "method")) is .Some(m) { r.method = m } else { im.note("The method ${word(e, "method")} became GET") }
+    r.url = insomnia_text(word(e, "url"), mut im)
+    let values = insomnia_rows(e, "pathParameters", mut im)
+    r.url = fill_path(r.url, values)
+    r.params = insomnia_rows(e, "parameters", mut im)
+    r.auth = insomnia_auth(e, mut im)
+    if e.get("body") is .Some(b) {
+        let kind = word(b, "mimeType")
+        let text = insomnia_text(word(b, "text"), mut im)
+        if kind == "application/x-www-form-urlencoded" || kind == "multipart/form-data" {
+            r.body_kind = .Form
+            r.form = insomnia_rows(b, "params", mut im)
+            if kind.starts_with("multipart") { im.note("A multipart form became a simple form. Vein cannot send files yet") }
+        } else if !text.is_empty() {
+            // Insomnia sends GraphQL as JSON, and keeps it that way in the file.
+            r.body_kind = if kind.contains("json") || kind.contains("graphql") { .Json } else { .Text }
+            if r.body_kind is .Text && !kind.is_empty() { put_content_type(mut r, kind) }
+            r.body = move text
+        } else if !word(b, "fileName").is_empty() { im.note("A file body was left out. Vein cannot send files yet") }
+    }
+    // Vein adds these headers itself.
+    let json = r.body_kind is .Json
+    let form = r.body_kind is .Form
+    r.headers = r.headers.filter { h =>
+        let same = h.name.lower() == "content-type" && ((json && h.value == "application/json") || form)
+        !same
+    }
+    if r.name.is_empty() { r.name = name_from_url(r.url) }
+    let _ = im.ws.add(home, move r)
+}
+
+priv fn insomnia_auth(e: std.json.DocNode, mut im: Import) -> Auth {
+    let .Some(a) = e.get("authentication") else { return Auth {} }
+    let kind = word(a, "type")
+    if truth(a, "disabled") { return Auth { kind: .None } }
+    match kind {
+        "bearer" => Auth { kind: .Bearer, token: insomnia_text(word(a, "token"), mut im) }
+        "basic" => {
+            let user = insomnia_text(word(a, "username"), mut im)
+            let password = insomnia_text(word(a, "password"), mut im)
+            Auth { kind: .Basic, user, password }
+        }
+        "apikey" => {
+            let key_name = insomnia_text(word(a, "key"), mut im)
+            let token = insomnia_text(word(a, "value"), mut im)
+            Auth { kind: .ApiKey, key_name, token, in_query: word(a, "addTo").lower().contains("quer") }
+        }
+        "none" => Auth { kind: .None }
+        "" => Auth {}
+        _ => {
+            im.note("Vein cannot sign in with \"$kind\". Set the auth by hand")
+            Auth { kind: .None }
+        }
+    }
+}

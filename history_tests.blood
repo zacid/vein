@@ -1,0 +1,57 @@
+namespace vein
+
+priv fn past(request: u64) -> Past { Past { id: 0, request, status: 200, url: "u" } }
+
+test "each request keeps its last 20 sends, and the whole list has an end" {
+    let h = History {}
+    let _ = h.add(past(2))
+    for i in 0..20u64 { let (_, gone) = h.add(past(1)); assert gone.is_empty() && i < 20 }
+    let (id, gone) = h.add(past(1))
+    assert id == 22 && gone == [2] && h.of(1).len() == 20 && h.items[h.of(1)[0]].id == 22 && h.of(2).len() == 1
+    for r in 3..600u64 { let _ = h.add(past(r)) }
+    assert h.items.len() == 500
+    assert h.forget([599, 598]).len() == 2 && h.items.len() == 498
+}
+
+test "history follows a renamed request, and waits for a missing one" {
+    let w = Workspace.starter()
+    w.name_files([])
+    let h = History {}
+    let _ = h.add(past(2))
+    let _ = h.add(past(3))
+    h.track(w)
+    assert h.items[0].path == "collections/getting-started/get-a-todo.json"
+    w.requests[0].file = "renamed"
+    h.track(w)
+    let other = w.clone()
+    let _ = other.remove(3)
+    h.link(other)
+    assert h.items[0].request == 2 && h.items[1].request == 0
+    h.track(other)
+    h.link(w)
+    assert h.items[1].request == 3
+}
+
+test "history is stored, and strange files are left alone" {
+    provide { std.sys.MemFs } {
+        assert load_history("/v").items.is_empty()
+        let h = History {}
+        let (id, _) = h.add(past(1))
+        let last: str = ""
+        write_past("/v", id, "body é")?
+        save_history("/v", h, mut last)?
+        write_past("/v", 77, "lost")?
+        std.sys.write_text("/v/history/notes.txt", "mine")?
+        let back = load_history("/v")
+        assert back == h && read_past("/v", id)? == "body é"
+        assert !std.sys.Fs.exists("/v/history/77.txt")? && std.sys.Fs.exists("/v/history/notes.txt")?
+        drop_past("/v", [id, 500])
+        assert (try read_past("/v", id)) is .Err(_)
+        std.sys.write_text("/v/history/index.json", "{oops")?
+        assert load_history("/v").items.is_empty()
+    }
+}
+
+test "times are short" {
+    assert ago(-5) == "just now" && ago(59) == "just now" && ago(60) == "1 min ago" && ago(7200) == "2 h ago" && ago(90_000) == "1 day ago" && ago(200_000) == "2 days ago"
+}

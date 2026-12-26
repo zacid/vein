@@ -1,0 +1,153 @@
+namespace vein
+
+priv fn press(mut a: Area, key: ui.KeyIn) -> AreaOut { a.handle(.Key { key, mods: ui.Mods {} }) }
+priv fn ctrl(mut a: Area, ch: u32) -> AreaOut { a.handle(.Key { key: .Char { ch }, mods: ui.Mods { cmd: true } }) }
+
+test "typing, Enter and Backspace edit the text and keep the indent" {
+    let a = Area {}
+    let _ = a.handle(.Text { text: "  ab" })
+    assert press(mut a, .Enter) is .Changed
+    let _ = a.handle(.Text { text: "é" })
+    assert a.text == "  ab\n  é"
+    let _ = press(mut a, .Backspace)
+    assert a.text == "  ab\n  " && a.caret == a.text.len()
+}
+
+test "undo and redo go back and forth" {
+    let a = Area {}
+    for c in ["a", "b", "c"] { let _ = a.handle(.Text { text: c.clone() }) }
+    let _ = press(mut a, .Enter)
+    let _ = ctrl(mut a, 'z')
+    assert a.text == "abc"
+    let _ = ctrl(mut a, 'z')
+    assert a.text == ""
+    let _ = ctrl(mut a, 'y')
+    assert a.text == "abc"
+}
+
+test "long lines wrap and arrows keep the column" {
+    let a = Area {}
+    a.resize(10, 3)
+    a.set("0123456789abcdef\nxy\nlonger", false)
+    assert a.rows.len() == 4
+    let _ = a.handle(.Press { row: 1, col: 5, clicks: 1, extend: false })
+    assert a.caret == 15
+    let _ = press(mut a, .Down)
+    assert a.caret == 19
+    let _ = press(mut a, .Down)
+    assert a.caret == 25 && a.top == 1
+}
+
+test "select all, copy and cut" {
+    let a = Area {}
+    a.set("one two", false)
+    let _ = a.handle(.Press { row: 0, col: 5, clicks: 2, extend: false })
+    assert ctrl(mut a, 'c') == .Copy { text: "two" }
+    let _ = ctrl(mut a, 'a')
+    assert ctrl(mut a, 'x') == .Cut { text: "one two" }
+    assert a.text == ""
+}
+
+test "a read-only area copies but never changes" {
+    let a = Area { read_only: true }
+    a.set("data", false)
+    let _ = a.handle(.Text { text: "x" })
+    let _ = press(mut a, .Delete)
+    let _ = ctrl(mut a, 'a')
+    assert ctrl(mut a, 'x') is .Nothing
+    assert a.text == "data" && ctrl(mut a, 'c') == .Copy { text: "data" }
+}
+
+test "json is coloured, also when a string wraps" {
+    let a = Area { json: true }
+    a.resize(12, 5)
+    a.set("{\"k\": \"0123456789 12\", \"n\": -1.5}", true)
+    assert spans(a.text, a.rows[0])[1].ink is .Key
+    assert a.rows[1].quoted && spans(a.text, a.rows[1])[0].ink is .Text
+    let last = spans("[true, 7]", Row { from: 0, to: 9, quoted: false })
+    assert last[1].ink is .Word && last[3].ink is .Number
+}
+
+/// A small generator, so each run tries the same edits.
+priv fn pick(mut seed: u64, n: u64) -> u64 {
+    seed = (seed * 1103515245 + 12345) % 2147483648
+    (seed / 65536) % n
+}
+
+test "random edits keep the text, rows and caret consistent" {
+    let seed: u64 = 7
+    let bits: [str; 7] = ["a", "é", "\n", "\"", "\\", "日本", "0123456789"]
+    let keys: [ui.KeyIn; 9] = [.Left, .Right, .Up, .Down, .Backspace, .Delete, .PageUp, .PageDown, .End]
+    for _ in 0..60u64 {
+        let a = Area { json: true }
+        a.resize(8 + pick(mut seed, 6), 1 + pick(mut seed, 4))
+        for _ in 0..40u64 {
+            let k = pick(mut seed, 20)
+            if k < 9 {
+                let mods = ui.Mods { shift: pick(mut seed, 2) == 1, cmd: pick(mut seed, 4) == 0 }
+                let _ = a.handle(.Key { key: keys[k], mods })
+            } else if k < 11 {
+                let _ = ctrl(mut a, if k == 9 { 'z' } else { 'y' })
+            } else {
+                let _ = a.handle(.Text { text: bits[pick(mut seed, 7)].clone() })
+            }
+            assert a.caret <= a.text.len() && a.text.is_char_boundary(a.caret) && a.text.is_char_boundary(a.anchor)
+            assert a.top <= a.max_top()
+            assert a.rows[0].from == 0 && a.rows[a.rows.len() - 1].to == a.text.len()
+            for i in 1..a.rows.len() {
+                assert a.rows[i].from == a.rows[i - 1].to || a.rows[i].from == a.rows[i - 1].to + 1
+            }
+            for r in a.rows { let _ = spans(a.text, r) }
+        }
+    }
+}
+
+test "a search marks every place, goes around, and scrolls to it" {
+    let a = Area { read_only: true }
+    a.resize(20, 5)
+    let text: str = ""
+    for i in 0..50u64 { text.push(if i % 10 == 3 { "x Token y\n" } else { "line\n" }) }
+    a.set(text, false)
+    a.find("tOKEN")
+    assert a.hits.len() == 5 && a.hit == 0 && a.selected() == "Token"
+    a.find_next(false)
+    assert a.hit == 1 && a.selected() == "Token" && a.top <= 13 && a.top + a.view > 13
+    a.find_next(true)
+    a.find_next(true)
+    assert a.hit == 4 && a.top <= 43 && a.top + a.view > 43
+    a.find_next(false)
+    assert a.hit == 0 && a.top <= 3
+    assert a.hits_near(a.rows[3].from, a.rows[3].to).len() == 1 && a.hits_near(a.rows[4].from, a.rows[4].to).is_empty()
+    a.find("nope")
+    assert a.hits.is_empty() && a.from() == a.to()
+    a.find("")
+    a.find_next(false)
+    assert a.hits.is_empty()
+}
+
+test "search results do not overlap, and may lie next to each other" {
+    assert hits_in("aaaaa", "aa") == [Hit { from: 0, to: 2 }, Hit { from: 2, to: 4 }]
+    assert hits_in("éÉ", "é").len() == 1 && hits_in("ab", "abc").is_empty()
+}
+
+priv fn lines(text: str, cols: u64, json: bool) -> Vec<str> {
+    let a = Area {}
+    a.resize(cols, 20)
+    a.set(text, json)
+    let out: Vec<str> = []
+    for r in a.rows { out.push(a.text[r.from..r.to].clone()) }
+    out
+}
+
+test "plain text wraps between words, and every character stays" {
+    assert lines("one two three four", 9, false) == ["one two ", "three ", "four"]
+    assert lines("abcdefghijklmnop xy", 8, false) == ["abcdefgh", "ijklmnop", " xy"]
+    assert lines("é é é é é é é é", 8, false).len() == 2
+    assert lines("one two three", 9, true)[0] == "one two t"
+    for cols in 8..30 {
+        let text = "Could not connect to the server.  Check   that it is running\n and thatthePortIsRightAndSoOn too "
+        let all = lines(text, cols, false)
+        for l in all { assert l.len() <= cols }
+        assert std.text.join(all, "") == text.replace("\n", "")
+    }
+}

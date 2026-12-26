@@ -1,0 +1,52 @@
+/// Finds files for the Import dialog. Vein has its own small file list, so it works the same way on
+/// every system.
+namespace vein
+
+@derive(Eq, Show)
+pub struct Entry { pub name: str, pub path: str, pub folder: bool }
+
+/// The most entries that the list shows.
+priv const MAX_ENTRIES: u64 = 500
+
+/// The largest file that Import reads.
+priv const MAX_IMPORT: u64 = 64_000_000
+
+/// Where the list starts: downloads, or else the home folder.
+pub fn first_dir() -> str needs { std.sys.Env, std.sys.Fs } {
+    let home = std.sys.Env.var("USERPROFILE") ?? std.sys.Env.var("HOME") ?? "."
+    let down = std.path.join(home.replace("\\", "/"), "Downloads")
+    if std.sys.Fs.exists(down) ?? false { down } else { home.replace("\\", "/") }
+}
+
+priv fn can_import(name: str) -> bool {
+    let n = name.lower()
+    n.ends_with(".json") || n.ends_with(".yaml") || n.ends_with(".yml") || n.ends_with(".txt") || n.ends_with(".sh")
+}
+
+/// The usable files and the folders in `dir`: files first, because the user looks for one.
+pub fn look(dir: str) -> Msg needs { std.sys.Fs } {
+    let .Ok(found) = (try std.sys.Fs.list(dir)) else { return .ImportFailed("Could not open $dir") }
+    let folders: Vec<str> = []
+    let files: Vec<str> = []
+    for e in found {
+        if e.name.starts_with(".") { continue }
+        if e.kind is .Dir { folders.push(e.name.clone()) } else if e.kind is .File && can_import(e.name) { files.push(e.name.clone()) }
+    }
+    folders.sort_by { a, b => std.text.cmp(a.lower(), b.lower()) }
+    files.sort_by { a, b => std.text.cmp(a.lower(), b.lower()) }
+    let out: Vec<Entry> = []
+    if (try std.path.parent(dir)) is .Ok(up) && !up.is_empty() && up != dir && up != "." { out.push(Entry { name: "..", path: up.clone(), folder: true }) }
+    for n in files { if out.len() < MAX_ENTRIES { out.push(Entry { name: n.clone(), path: std.path.join(dir, n), folder: false }) } }
+    for n in folders { if out.len() < MAX_ENTRIES { out.push(Entry { name: n.clone(), path: std.path.join(dir, n), folder: true }) } }
+    .GotDir { dir: dir.clone(), entries: out }
+}
+
+/// Reads the file at `path` for import, or lists it when it is a folder.
+pub fn read_file(path: str) -> Msg needs { std.sys.Fs } {
+    if path.is_empty() { return .ImportFailed("Enter the path of a file.") }
+    if (try std.sys.Fs.list(path)) is .Ok(_) { return look(path) }
+    let .Ok(bytes) = (try std.sys.Fs.read(path)) else { return .ImportFailed("Could not read $path") }
+    if bytes.len() > MAX_IMPORT { return .ImportFailed("The file is larger than 64 MB.") }
+    let text: Option<str> = try std.text.from_utf8_slice(bytes)
+    if text is .Some(t) { .GotImport(t.clone()) } else { .ImportFailed("The file is not text.") }
+}
