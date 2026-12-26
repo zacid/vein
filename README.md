@@ -32,9 +32,19 @@ A small, open source desktop REST client, written in [Blood](https://blood-lang.
 
 On macOS, use Cmd in place of Ctrl.
 
+## Install
+
+| System | File | Then |
+|---|---|---|
+| Windows 10/11 | `vein-windows-x86_64.zip` | Start `vein.exe`. |
+| macOS 15+ (Apple silicon) | `vein-macos-arm64.zip` | Move `Vein.app` to Applications. Apple has not checked it, so macOS stops the first start: allow it in System Settings, Privacy & Security. |
+| Linux (x86-64, Ubuntu 24.04 or newer) | `vein-linux-x86_64.tar.gz` | Start `./vein`, or run `./install-linux.sh` to add it to your app menu. You need a Vulkan driver. |
+
+The files are on the Releases page. Each run of the `build` workflow also makes them. A tag such as `v0.2.0` makes a draft release.
+
 ## Build
 
-You need Blood 0.0.23 and Clang.
+You need Blood 0.0.24 and Clang.
 
 ```sh
 blood pkg fetch
@@ -42,13 +52,11 @@ blood test
 blood build -o vein        # on Windows: blood build -o vein.exe
 ```
 
-On Windows, `pwsh tools/set-icon.ps1` then gives `vein.exe` its icon. Run it after each build. For your own icon, replace `tools/vein.ico`.
-
 | System | Also needed | State |
 |---|---|---|
-| Windows 10/11 | MSVC C++ Build Tools and a Windows SDK | Tested on Windows 11 |
-| macOS 15+ (Apple silicon) | Xcode command line tools | Not tested yet |
-| Linux | A Vulkan driver, wgpu-native v29, and the Wayland, XCB, xkbcommon, FreeType, HarfBuzz and Fontconfig development packages. See the README of Blood's `ui` package. | Not tested yet |
+| Windows 10/11 | MSVC C++ Build Tools and a Windows SDK | Used daily on Windows 11 |
+| macOS 15+ (Apple silicon) | Xcode command line tools. `tools/package-mac.sh` makes `Vein.app`. | GitHub builds it, starts it and sends a request |
+| Linux (x86-64) | Clang 19 or newer, the packages in [build.yml](.github/workflows/build.yml), and `sudo sh tools/get-wgpu.sh` | GitHub builds it, starts it and sends a request |
 
 ## Your data
 
@@ -98,6 +106,7 @@ In the Extract tab, write a variable name and where its value is. `$.data.token`
 | `area.blood`, `area_view.blood` | The text editor and response viewer |
 | `view.blood`, `sidebar.blood`, `dialogs.blood`, `picker.blood`, `main.blood` | The window |
 | `icon.c` | The window icon on Windows |
+| `tools/` | Icons, and scripts that make and try the packages |
 
 ## License
 

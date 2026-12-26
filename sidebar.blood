@@ -67,7 +67,8 @@ pub fn sidebar(mut v: ui.View<Msg>, s: State, p: Palette) {
     let view = s.side_view()
     v.col("side", ui.Box { w: .Fixed(SIDE), h: .Fill, gap: 10.0, style: side }) { mut v =>
         v.row("brand", ui.Box { h: .Fixed(28.0), gap: 6.0, align: .Center }) { mut v =>
-            v.text("name", "Vein", brand)
+            // On macOS the window buttons are here, and the menu bar shows the name.
+            if std.os.target_os() != 1 { v.text("name", "Vein", brand) }
             v.space()
             small(mut v, "theme", if s.ws.light { "Dark" } else { "Light" }, p, .Theme)
             small(mut v, "add", "New request", p, .NewRequest(0))

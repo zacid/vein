@@ -17,6 +17,7 @@ Package {
         // libvcruntime goes into the program, so it needs no Visual C++ package on the computer.
         windows: Link { libs: ["user32", "gdi32", "libvcruntime"], ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"] }
     }
+    windows: Windows { icon: "tools/vein.ico", product: "Vein", description: "Vein", copyright: "Vein contributors, MIT license" }
     grants: [
         Grant { via: ["http", "schedule"], caps: [.Clock] }
         Grant { via: ["http", "tls"], caps: [.Fs] }

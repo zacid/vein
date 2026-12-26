@@ -15,9 +15,9 @@ concurrency:
   cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
 env:
-  BLOOD_VERSION: 0.0.23
+  BLOOD_VERSION: 0.0.24
   # The commit of that version, for its install script.
-  BLOOD_COMMIT: f3fc22cb0beab5bef698feaf274a7d472deb61af
+  BLOOD_COMMIT: 41b020de0f8213cccfbd1d538d937ca0eb4b9c1a
 
 jobs:
   linux:
@@ -101,7 +101,6 @@ jobs:
       - run: blood check --all-errors
       - run: blood test --all-errors
       - run: blood build -o vein.exe
-      - run: ./tools/set-icon.ps1
       - name: Package
         run: |
           New-Item -ItemType Directory dist | Out-Null
