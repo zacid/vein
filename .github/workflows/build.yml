@@ -42,9 +42,7 @@ jobs:
           sh "$RUNNER_TEMP/install.sh" --version "$BLOOD_VERSION"
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
       - name: Get wgpu-native
-        run: |
-          sh tools/get-wgpu.sh "$RUNNER_TEMP/wgpu"
-          echo "BLOOD_CC=$RUNNER_TEMP/wgpu/wgpu-cc" >> "$GITHUB_ENV"
+        run: sudo sh tools/get-wgpu.sh
       - run: blood pkg fetch
       - run: blood check --all-errors
       - run: blood test --all-errors
