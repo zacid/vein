@@ -98,6 +98,7 @@ pub fn sidebar(mut v: ui.View<Msg>, s: State, p: Palette) {
         v.row("end", ui.Box { h: .Fixed(28.0), gap: 6.0 }) { mut v =>
             small(mut v, "collection", "New collection", p, .NewFolder(0))
             v.space()
+            small(mut v, "run", "Run", p, .OpenRun(0))
             small(mut v, "import", "Import", p, .Open(.Import))
         }
     }

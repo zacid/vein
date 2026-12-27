@@ -25,6 +25,7 @@ priv struct RequestFile {
     @std.Json(omit_empty) body: Vec<str> = []
     @std.Json(omit_empty) form: Vec<Pair> = []
     @std.Json(omit_empty) saves: Vec<Pair> = []
+    @std.Json(omit_empty) checks: Vec<Check> = []
 }
 
 @derive(std.Json)
@@ -223,7 +224,7 @@ pub fn Workspace.to_files(w: Workspace, mut secrets: Map<str, str>) -> Vec<File>
             name: r.name.clone(), seq: r.seq, method: r.method.clone(), url: r.url.clone()
             params: r.params.clone(), headers: r.headers.clone(), auth: hide_auth(r.auth, path, mut secrets)
             body_kind: r.body_kind, body: if r.body.is_empty() { [] } else { r.body.split("\n") }
-            form: r.form.clone(), saves: r.saves.clone()
+            form: r.form.clone(), saves: r.saves.clone(), checks: r.checks.clone()
         }))
         out.push(File { path, text })
     }
@@ -303,7 +304,7 @@ pub fn open_files(files: Vec<File>, secrets: Map<str, str>) -> Opened {
                             id: 0, name: or_name(r.name, leaf), method: r.method.clone(), url: r.url.clone()
                             params: r.params.clone(), headers: r.headers.clone(), auth
                             body_kind: r.body_kind, body: std.text.join(r.body, "\n")
-                            form: r.form.clone(), saves: r.saves.clone()
+                            form: r.form.clone(), saves: r.saves.clone(), checks: r.checks.clone()
                         })
                         let last = w.requests.len() - 1
                         w.requests[last].file = leaf.clone()

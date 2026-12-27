@@ -26,6 +26,8 @@ pub struct Reply {
     pub note: str = ""
     /// The cookies that servers set on the way.
     pub cookies: Vec<Given> = []
+    /// The results of the request's tests.
+    pub tests: Vec<Verdict> = []
 }
 
 pub struct Done { pub job: u64, pub request: u64, pub reply: Reply }

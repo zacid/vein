@@ -1,0 +1,150 @@
+/// Tests of a response: rows such as `status` `is` `200`. `run.blood` uses them for whole folders.
+namespace vein
+
+@derive(std.Json, Eq, Show, Copy)
+pub enum Op { Is, IsNot, Contains, Less, More, Exists, Missing }
+
+/// The ways to compare, in menu order.
+pub const OPS: [Op; 7] = [.Is, .IsNot, .Contains, .Less, .More, .Exists, .Missing]
+
+pub fn Op.label(o: Op) -> str {
+    match o {
+        .Is => "is"
+        .IsNot => "is not"
+        .Contains => "contains"
+        .Less => "is less than"
+        .More => "is more than"
+        .Exists => "exists"
+        .Missing => "is missing"
+    }
+}
+
+/// `exists` and `is missing` compare with nothing.
+pub fn Op.compares(o: Op) -> bool { !(o is .Exists) && !(o is .Missing) }
+
+/// One test. `what` names a part of the response, and `value` can use variables.
+@derive(std.Json, Eq, Show)
+pub struct Check {
+    pub what: str = ""
+    pub op: Op = .Is
+    pub value: str = ""
+    pub on: bool = true
+}
+
+/// Whether the row takes part. The user may have filled in only half of it.
+pub fn Check.used(c: Check) -> bool { c.on && !c.what.trim().is_empty() }
+
+/// The result of one test. `got` says why it failed.
+@derive(Eq, Show)
+pub struct Verdict { pub ok: bool, pub text: str, pub got: str = "" }
+
+/// Every value that `what` names: `status`, `time` in ms, `size` in bytes, `body`, `header:Name`,
+/// or a JSONPath into the body.
+pub fn look_up(what: str, r: Reply) -> Vec<str> fails { BadPath } {
+    let text = what.trim()
+    let low = text.lower()
+    match low {
+        "status" => return ["${r.status}"]
+        "time" => return ["${r.ms}"]
+        "size" => return ["${r.size}"]
+        "body" => return [r.text.clone()]
+        _ => {}
+    }
+    let out: Vec<str> = []
+    if low.starts_with("header:") {
+        let name = low[7..].trim()
+        for h in r.headers { if h.name.lower() == name { out.push(h.value.clone()) } }
+        return out
+    }
+    in_body(text, r)?
+}
+
+/// Every value that the JSONPath `path` finds in the body.
+pub fn in_body(path: str, r: Reply) -> Vec<str> fails { BadPath } {
+    let out: Vec<str> = []
+    for raw in parse_path(path)?.find(r.text)?.values { out.push(plain(raw)) }
+    out
+}
+
+priv fn number(text: str) -> Option<f64> { try std.num.parse_f64(text.trim()) }
+
+/// The same text, or the same number: `1.0` is `1`. Large whole numbers do not fit in an f64, so only
+/// their text counts.
+priv fn same(a: str, b: str) -> bool {
+    if a == b { return true }
+    let .Some(x) = number(a) else { return false }
+    let .Some(y) = number(b) else { return false }
+    x == y && !is_large(x)
+}
+
+/// The words of a test, as the user wrote it. A variable stays a name, so no secret shows.
+priv fn Check.text(c: Check) -> str {
+    if c.op.compares() { "${c.what.trim()} ${c.op.label()} ${brief(c.value)}" } else { "${c.what.trim()} ${c.op.label()}" }
+}
+
+/// Why `c` fails for `r`, or `""` when it holds.
+priv fn Check.fault(c: Check, r: Reply, mut sc: Scope) -> str {
+    if !r.error.is_empty() { return "There was no response." }
+    let values: Vec<str> = []
+    match try look_up(c.what, r) {
+        .Err(e) => return e.why.clone()
+        .Ok(all) => values = all.clone()
+    }
+    if c.op is .Exists { return if values.is_empty() { "It is missing." } else { "" } }
+    if c.op is .Missing { return if values.is_empty() { "" } else { "It is \"${brief(values[0])}\"." } }
+    if values.is_empty() { return "It is missing." }
+    let want: str = ""
+    match try expand(c.value, mut sc) {
+        .Err(e) => return e.why.clone()
+        .Ok(t) => want = t.clone()
+    }
+    let got = values[0].clone()
+    let holds = false
+    match c.op {
+        .IsNot => holds = !same(got, want)
+        .Contains => for v in values { if v.contains(want) { holds = true } }
+        .Less | .More => {
+            let .Some(a) = number(got) else { return "\"${brief(got)}\" is not a number." }
+            let .Some(b) = number(want) else { return "The test needs a number to compare with." }
+            holds = if c.op is .Less { a < b } else { a > b }
+        }
+        _ => holds = same(got, want)
+    }
+    if holds { "" } else { "It is \"${brief(got)}\"." }
+}
+
+/// Runs every test that is on.
+pub fn judge(checks: Vec<Check>, r: Reply, mut sc: Scope) -> Vec<Verdict> {
+    let out: Vec<Verdict> = []
+    for c in checks {
+        if !c.used() { continue }
+        let got = c.fault(r, mut sc)
+        out.push(Verdict { ok: got.is_empty(), text: c.text(), got })
+    }
+    out
+}
+
+pub fn passed(all: Vec<Verdict>) -> u64 {
+    let n: u64 = 0
+    for v in all { if v.ok { n += 1 } }
+    n
+}
+
+@derive(Eq, Show)
+pub enum CheckCell { What(str), Op(u64), Value(str), Toggle, Remove }
+
+pub fn edit_checks(mut rows: Vec<Check>, at: u64, cell: CheckCell) {
+    let i = std.num.min(at, rows.len())
+    if at >= rows.len() {
+        // The empty row at the end becomes real when the user fills it in.
+        if cell is .Toggle || cell is .Remove { return }
+        rows.push(Check {})
+    }
+    match cell {
+        .What(t) => rows[i].what = t.clone()
+        .Op(k) => if k < OPS.len() { rows[i].op = OPS[k] }
+        .Value(t) => rows[i].value = t.clone()
+        .Toggle => rows[i].on = !rows[i].on
+        .Remove => { let _ = try rows.remove(i) }
+    }
+}

@@ -7,17 +7,12 @@ priv const MAX_SAVED: u64 = 65_536
 /// The value that `rule` finds: `header:Name`, or a JSONPath into the body.
 pub fn saved_value(rule: str, r: Reply) -> str fails { BadPath } {
     let text = rule.trim()
-    if text.lower().starts_with("header:") {
-        let name = text[7..].trim().lower()
-        for h in r.headers { if h.name.lower() == name { return h.value.clone() } }
-        fail BadPath { why: "The response has no header \"$name\"." }
-    }
     if text.is_empty() { fail BadPath { why: "Say where the value is, such as $$.token or header:ETag." } }
-    let got = parse_path(text)?.find(r.text)?
-    if got.values.is_empty() { fail BadPath { why: "Nothing in the response matches $text." } }
-    let value = plain(got.values[0])
-    if value.len() > MAX_SAVED { fail BadPath { why: "The value at $text is larger than 64 KB." } }
-    value
+    // A bare `status` is a name in the body here. Only tests use it for the status code.
+    let got = if text.lower().starts_with("header:") { look_up(text, r)? } else { in_body(text, r)? }
+    if got.is_empty() { fail BadPath { why: "Nothing in the response matches $text." } }
+    if got[0].len() > MAX_SAVED { fail BadPath { why: "The value at $text is larger than 64 KB." } }
+    got[0].clone()
 }
 
 /// Puts `value` in place of the saved value with this name in this environment.

@@ -1,7 +1,7 @@
 /// Turns a saved request into the request that goes on the wire.
 namespace vein
 
-pub const USER_AGENT: str = "Vein/0.2"
+pub const USER_AGENT: str = "Vein/0.3"
 
 /// Why a request could not be built, in words for the user.
 pub struct Invalid { pub why: str }

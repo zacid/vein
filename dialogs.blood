@@ -1,4 +1,5 @@
-/// Draws the dialogs: variables, folder settings, moving, cookies and import.
+/// Draws the dialogs: variables, folder settings, moving, cookies and import. The run dialog is in
+/// `checks_view.blood`.
 namespace vein
 
 /// Like `ui.kit.dialog`, but wide enough for tables.
@@ -56,6 +57,7 @@ pub fn dialogs(mut v: ui.View<Msg>, s: State, p: Palette) {
         .Move(id) => move_dialog(mut v, s, id, p)
         .Cookies => cookie_list(mut v, s, p)
         .Import => import_dialog(mut v, s, p)
+        .Run(_) => run_dialog(mut v, s, p)
     }
 }
 
@@ -106,6 +108,7 @@ priv fn folder(mut v: ui.View<Msg>, s: State, f: Folder, p: Palette) {
             ui.kit.icon_button(mut v, "down", "Move down", "arrow.down", .Sm, .Secondary, p.kit, .Shift(false))
         }
         v.row("acts", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+            small(mut v, "run", "Run", p, .OpenRun(f.id))
             small(mut v, "request", "New request", p, .NewRequest(f.id))
             small(mut v, "inner", "New folder inside", p, .NewFolder(f.id))
             small(mut v, "move", "Move", p, .Open(.Move(f.id)))

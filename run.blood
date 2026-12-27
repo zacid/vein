@@ -1,0 +1,159 @@
+/// Sends all requests of a folder, one after the other, and tells which ones pass.
+namespace vein
+
+@derive(Copy, Eq, Show)
+pub enum Stage { Waiting, Going, Passed, Failed, Skipped }
+
+/// One request of a run. The name and method are those from the start.
+@derive(Eq, Show)
+pub struct RunItem {
+    pub request: u64
+    pub method: str
+    pub name: str
+    pub stage: Stage = .Waiting
+    pub status: u64 = 0
+    pub ms: u64 = 0
+    /// How many tests it has, and how many of them hold.
+    pub tests: u64 = 0
+    pub good: u64 = 0
+    /// Why it failed, one line for each reason.
+    pub why: Vec<str> = []
+}
+
+@derive(Eq, Show)
+pub struct Run {
+    /// The folder, or `0` before the first run.
+    pub folder: u64 = 0
+    pub name: str = ""
+    /// The environment that it started with.
+    pub env: str = ""
+    pub items: Vec<RunItem> = []
+    pub at: u64 = 0
+    pub job: u64 = 0
+    pub going: bool = false
+    pub started: bool = false
+    pub start_ns: u64 = 0
+    pub ms: u64 = 0
+}
+
+pub fn Run.count(r: Run, stage: Stage) -> u64 {
+    let n: u64 = 0
+    for i in r.items { if i.stage == stage { n += 1 } }
+    n
+}
+
+/// Such as "4 passed, 1 failed, 2 not sent, 1.2 s".
+pub fn Run.summary(r: Run) -> str {
+    let out: Vec<str> = ["${r.count(.Passed)} passed"]
+    if r.count(.Failed) > 0 { out.push("${r.count(.Failed)} failed") }
+    if r.count(.Skipped) > 0 { out.push("${r.count(.Skipped)} not sent") }
+    out.push(time_text(r.ms))
+    std.text.join(out, ", ")
+}
+
+/// The result as plain text, for a message or an issue.
+pub fn Run.report(r: Run) -> str {
+    let out = "${r.name}: ${r.summary()}\n"
+    for i in r.items {
+        let word: str = match i.stage { .Passed => "PASS", .Failed => "FAIL", _ => "----" }
+        out.push("\n$word  ${i.method} ${i.name}")
+        if i.status > 0 { out.push("  ${i.status}  ${time_text(i.ms)}") }
+        if i.tests > 0 { out.push("  ${i.good}/${i.tests} tests") }
+        for line in i.why { out.push("\n      $line") }
+    }
+    out.push("\n")
+    out
+}
+
+/// Why a reply does not pass. An error status fails, unless a test looks at the status itself.
+priv fn faults(checks: Vec<Check>, all: Vec<Verdict>, r: Reply) -> Vec<str> {
+    if !r.error.is_empty() { return [r.error.lines()[0].clone()] }
+    let out: Vec<str> = []
+    let asks = false
+    for c in checks { if c.used() && c.what.trim().lower() == "status" { asks = true } }
+    if !asks && r.status >= 400 { out.push("The status is ${"${r.status} ${reason(r.status)}".trim()}.") }
+    for v in all { if !v.ok { out.push("Failed test: ${v.text}. ${v.got}") } }
+    out
+}
+
+/// Fills the list for folder `id`, with everything below it, in the order of the sidebar.
+pub fn State.run_list(mut s: State, id: u64) {
+    let .Some(f) = s.ws.find_folder(id) else { s.run = Run {}; return }
+    let run = Run { folder: id, name: s.ws.folders[f].name.clone(), env: s.ws.env_name() }
+    for row in s.ws.rows(true, "") {
+        if row.folder || !s.ws.chain(s.ws.requests[row.at].folder).contains(id) { continue }
+        run.items.push(RunItem { request: row.id, method: s.ws.requests[row.at].method.clone(), name: s.ws.requests[row.at].name.clone() })
+    }
+    s.run = move run
+}
+
+pub fn State.run_start(mut s: State, now_ns: u64) {
+    if s.run.going { return }
+    s.run_list(s.run.folder)
+    if s.run.items.is_empty() { return }
+    s.run.going = true
+    s.run.started = true
+    s.run.start_ns = now_ns
+    s.run_next(now_ns)
+}
+
+/// Sends the next request. One that cannot be built fails at once, and the run goes on.
+priv fn State.run_next(mut s: State, now_ns: u64) {
+    while s.run.going {
+        if s.run.at >= s.run.items.len() { s.run_end(now_ns, ""); return }
+        // The rest would go to another server than the user started with.
+        if s.ws.env_name() != s.run.env { s.run_end(now_ns, "The environment changed, so the run stopped."); return }
+        let id = s.run.items[s.run.at].request
+        // One that the user sent by hand makes way.
+        s.flights = s.flights.filter { f => f.request != id }
+        match try s.launch(id, now_ns) {
+            .Ok(job) => {
+                s.run.job = job
+                s.run.items[s.run.at].stage = .Going
+                return
+            }
+            .Err(e) => s.run_mark([e.why.clone()], now_ns)
+        }
+    }
+}
+
+/// Files the result of the request at `at` and moves on.
+priv fn State.run_mark(mut s: State, why: Vec<str>, now_ns: u64) {
+    let bad = !why.is_empty()
+    s.run.items[s.run.at].stage = if bad { .Failed } else { .Passed }
+    s.run.items[s.run.at].why = why.clone()
+    s.run.at += 1
+    if bad && s.run_strict { s.run_end(now_ns, "") }
+}
+
+/// Takes the reply of the run's request. `lost` is a value that Extract did not find.
+pub fn State.run_took(mut s: State, checks: Vec<Check>, r: Reply, lost: str, now_ns: u64) {
+    let at = s.run.at
+    s.run.items[at].status = r.status
+    s.run.items[at].ms = r.ms
+    s.run.items[at].tests = r.tests.len()
+    s.run.items[at].good = passed(r.tests)
+    let why = faults(checks, r.tests, r)
+    if !lost.is_empty() { why.push(lost.clone()) }
+    s.run_mark(why, now_ns)
+    s.run_next(now_ns)
+}
+
+pub fn State.run_end(mut s: State, now_ns: u64, why: str) {
+    if !s.run.going { return }
+    s.run.going = false
+    s.run.job = 0
+    s.run.ms = if now_ns > s.run.start_ns { (now_ns - s.run.start_ns) / 1_000_000 } else { 0 }
+    for i in 0..s.run.items.len() {
+        if s.run.items[i].stage is .Waiting || s.run.items[i].stage is .Going { s.run.items[i].stage = .Skipped }
+    }
+    // With the dialog closed, the line at the bottom tells the result.
+    s.note = if !why.is_empty() { why.clone() } else if s.dialog is .Run(_) { "" } else { "${s.run.name}: ${s.run.summary()}" }
+}
+
+/// Stops the run when its request is no longer on its way, such as after Cancel.
+pub fn State.run_check(mut s: State, now_ns: u64) {
+    if !s.run.going { return }
+    for f in s.flights { if f.job == s.run.job { return } }
+    s.run_end(now_ns, "The run stopped.")
+}

@@ -1,0 +1,116 @@
+/// Draws the Tests tab, the results of the tests, and the dialog that runs a folder.
+namespace vein
+
+/// The rows of the Tests tab. The empty row at the end is for the next one.
+pub fn check_table(mut v: ui.View<Msg>, s: State, rows: Vec<Check>, p: Palette, h: f32) {
+    let names: Vec<str> = []
+    for o in OPS { names.push(o.label()) }
+    let edge = v.style(ui.Style { pad: ui.Insets { left: 0.0, top: 3.0, right: 0.0, bottom: 3.0 } })
+    let blank = v.style(ui.Style { radius: 5.0, border_w: 1.0, border: .Some(p.t.border), bg: .Some(ui.Color.clear()) })
+    v.scroll("table", ui.Box { h: .Fixed(h), gap: 6.0, style: edge }) { mut v =>
+        for i in 0..=rows.len() {
+            let real = i < rows.len()
+            let c = if real { rows[i].clone() } else { Check {} }
+            v.row_ix(i, ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                if real { tick(mut v, c.on, "Use this row", p, .Check { at: i, cell: .Toggle }) } else {
+                    v.rect("on", ui.Box { w: .Fixed(20.0), h: .Fixed(20.0), style: blank })
+                }
+                field(mut v, "what", "status", c.what, p, .Fill) { move t => .Check { at: i, cell: .What(t) } }
+                let at: u64 = 0
+                for k in 0..OPS.len() { if OPS[k] == c.op { at = k } }
+                picker(mut v, "op", names, at, s.menu == .Check(i), 116.0, 130.0, p, .Check(i)) { k => .Check { at: i, cell: .Op(k) } }
+                if c.op.compares() {
+                    field(mut v, "value", "200", c.value, p, .Fill) { move t => .Check { at: i, cell: .Value(t) } }
+                } else { v.spacer("value", .Fill, .Fixed(CONTROL)) }
+                if real {
+                    ui.kit.icon_button(mut v, "drop", "Remove test", "trash", .Sm, .Ghost, p.kit, .Check { at: i, cell: .Remove })
+                } else { v.spacer("drop", .Fixed(26.0), .Fixed(26.0)) }
+            }
+        }
+    }
+}
+
+priv fn mark(mut v: ui.View<Msg>, stage: Stage, p: Palette) {
+    let (sign, color): (str, ui.Color) = match stage {
+        .Passed => ("✓", method_color("GET", p.light))
+        .Failed => ("×", method_color("DELETE", p.light))
+        .Going => ("…", p.t.text)
+        _ => ("·", p.t.subtle)
+    }
+    let ink = v.style(ui.Style { font: ui.Font.aligned(14.0, ui.FACE_BOLD, .Center), color: .Some(color) })
+    v.text_box("mark", sign, .Fixed(18.0), .Fixed(18.0), ink)
+}
+
+/// The results for the reply on screen.
+pub fn verdicts(mut v: ui.View<Msg>, all: Vec<Verdict>, p: Palette, h: f32) {
+    if all.is_empty() {
+        note(mut v, "none", "This request has no tests. A test checks each response, such as: status is 200.", p)
+        v.row("start", ui.Box { h: .Fixed(28.0) }) { mut v => small(mut v, "add", "Test the status", p, .AddCheck) }
+        return
+    }
+    let line = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(p.t.text) })
+    let why = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_REGULAR), color: .Some(method_color("DELETE", p.light)) })
+    v.scroll("tests", ui.Box { h: .Fixed(h), gap: 10.0 }) { mut v =>
+        for i in 0..all.len() {
+            v.row_ix(i, ui.Box { h: .Hug, gap: 8.0 }) { mut v =>
+                mark(mut v, if all[i].ok { .Passed } else { .Failed }, p)
+                v.col("words", ui.Box { h: .Hug, gap: 3.0 }) { mut v =>
+                    v.text_box("text", all[i].text, .Fill, .Hug, line)
+                    if !all[i].ok { v.text_box("got", all[i].got, .Fill, .Hug, why) }
+                }
+            }
+        }
+    }
+}
+
+pub fn run_dialog(mut v: ui.View<Msg>, s: State, p: Palette) {
+    let run = s.run.clone()
+    sheet(mut v, "run", "Run ${brief(run.name)}", 640.0, p) { mut v =>
+        let env: str = if run.env.is_empty() { "no environment" } else { "the environment \"${brief(run.env)}\"" }
+        note(mut v, "how", "Sends ${count(run.items.len(), "request")} in this order, with $env. Each one can use what Extract saved before it.", p)
+        v.row("strict", ui.Box { h: .Fixed(24.0), gap: 8.0, align: .Center }) { mut v =>
+            tick(mut v, s.run_strict, "Stop when a request fails", p, .RunStrict)
+            note(mut v, "text", "Stop when a request fails", p)
+        }
+        if run.items.is_empty() { label(mut v, "none", "There are no requests in here.", p) } else {
+            v.scroll("list", ui.Box { h: .Fixed(room(s, 260.0)), gap: 2.0 }) { mut v =>
+                for i in 0..run.items.len() { run_row(mut v, i, run.items[i], p) }
+            }
+        }
+        let tone = if run.count(.Failed) > 0 { method_color("DELETE", p.light) } else { method_color("GET", p.light) }
+        let ink = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD), color: .Some(if run.going { p.t.muted } else { tone }) })
+        v.row("end", ui.Box { h: .Fixed(34.0), gap: 6.0, align: .Center }) { mut v =>
+            if run.going { v.text("state", "Sending ${run.at + 1} of ${run.items.len()}…", ink) } else if run.started { v.text("state", run.summary(), ink) }
+            v.space()
+            if run.started && !run.going { ui.kit.button(mut v, "report", "Copy report", ui.kit.ButtonStyle { kind: .Secondary }, p.kit, .CopyReport) }
+            ui.kit.button(mut v, "done", "Close", ui.kit.ButtonStyle { kind: .Secondary }, p.kit, .Open(.None))
+            if run.going { ui.kit.button(mut v, "stop", "Stop", ui.kit.ButtonStyle { kind: .Danger }, p.kit, .RunStop) } else if !run.items.is_empty() {
+                ui.kit.button(mut v, "start", if run.started { "Run again" } else { "Run" }, ui.kit.ButtonStyle { kind: .Primary }, p.kit, .RunStart)
+            }
+        }
+    }
+}
+
+priv fn run_row(mut v: ui.View<Msg>, i: u64, r: RunItem, p: Palette) {
+    let face = v.style(ui.Style { pad: ui.Insets.xy(6.0, 5.0), radius: 6.0, bg: .Some(ui.Color.clear()), hover_bg: .Some(p.t.border.with_alpha(0.5)) })
+    let tag = v.style(ui.Style { font: ui.Font.sized(10.0, ui.FACE_BOLD), color: .Some(method_color(r.method, p.light)) })
+    let name = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(if r.stage is .Skipped { p.t.subtle } else { p.t.text }) })
+    let why = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(method_color("DELETE", p.light)) })
+    v.row_ix(i, ui.Box { h: .Hug, gap: 8.0, style: face }) { mut v =>
+        v.on_click(.RunPick(r.request))
+        mark(mut v, r.stage, p)
+        v.col("words", ui.Box { h: .Hug, gap: 3.0 }) { mut v =>
+            v.row("line", ui.Box { h: .Fixed(18.0), gap: 8.0, align: .Center }) { mut v =>
+                v.text_box("method", tag_text(r.method), .Fixed(36.0), .Fixed(14.0), tag)
+                v.text_box("name", if r.name.is_empty() { "No name" } else { r.name.clone() }, .Fill, .Fixed(18.0), name)
+                if r.stage is .Skipped { note(mut v, "skipped", "Not sent", p) }
+                if r.tests > 0 { note(mut v, "tests", "${r.good}/${r.tests} tests", p) }
+                if r.status > 0 {
+                    note(mut v, "status", "${r.status}", p)
+                    note(mut v, "ms", time_text(r.ms), p)
+                }
+            }
+            for k in 0..r.why.len() { v.row_ix(k, ui.Box { h: .Hug }) { mut v => v.text_box("why", r.why[k], .Fill, .Hug, why) } }
+        }
+    }
+}

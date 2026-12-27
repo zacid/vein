@@ -1,7 +1,7 @@
 /// Vein: a small, open source desktop REST client.
 Package {
     name: "vein"
-    version: "0.2.0"
+    version: "0.3.0"
     entry: "vein.main"
     deps: [
         Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }

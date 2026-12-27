@@ -43,7 +43,7 @@ test "every tab, menu and dialog draws, and focus targets exist" {
     let w = open(s)
     assert w.rect_of(vein.url_id()) is .Some(_)
     let request = main().child("panes").child("request")
-    for i in 0..5u64 {
+    for i in 0..6u64 {
         press(mut w, mut s, request.child("tabs").child("items").index(i).child("tab"))
         assert s.tab == i
     }
@@ -58,7 +58,7 @@ test "every tab, menu and dialog draws, and focus targets exist" {
     step(mut w, s)
     assert w.rect_of(vein.search_id()) is .Some(_)
     let reply = main().child("panes").child("reply")
-    for i in 0..3u64 {
+    for i in 0..4u64 {
         press(mut w, mut s, reply.child("tabs").child("items").index(i).child("tab"))
         assert s.reply_tab == i
     }
@@ -71,7 +71,7 @@ test "every dialog fits in the smallest window, with all its rows" {
     vein.update(mut s, .Auth { folder: 1, edit: .Kind(4) }, 1)
     for i in 0..30u64 { vein.update(mut s, .Row { table: .Vars, at: i + 1, cell: .Name("v$i") }, 1) }
     let w = open(s)
-    let kinds: [(vein.Dialog, str); 5] = [(.Variables, "variables"), (.Folder(1), "folder"), (.Move(2), "move"), (.Cookies, "cookies"), (.Import, "import")]
+    let kinds: [(vein.Dialog, str); 6] = [(.Run(1), "run"), (.Variables, "variables"), (.Folder(1), "folder"), (.Move(2), "move"), (.Cookies, "cookies"), (.Import, "import")]
     for k in kinds {
         vein.update(mut s, .Open(k.0), 1)
         step(mut w, s)
@@ -225,15 +225,55 @@ test "no control leaves its pane in the smallest window, in any tab" {
         vein.update(mut s, .Row { table: .Params, at: i, cell: .Name("p$i") }, 1)
         vein.update(mut s, .Row { table: .Headers, at: i, cell: .Name("h$i") }, 1)
         vein.update(mut s, .Row { table: .Saves, at: i, cell: .Name("s$i") }, 1)
+        vein.update(mut s, .Check { at: i, cell: .What("status") }, 1)
     }
+    vein.update(mut s, .Send, 1)
+    s.finish(vein.Done { job: 1, request: s.current, reply: vein.Reply { status: 200, text: "a", headers: [vein.Pair { name: "A", value: "b" }] } })
+    for wide in [1080.0f32, 1180.0f32] {
+    vein.update(mut s, .Resized { w: wide, h: 560.0, focused: true }, 1)
     let w = open(s)
     for side in ["request", "reply"] {
         let pane = main().child("panes").child(side)
         let r = rect(w, pane)
         let t = rect(w, pane.child("tabs").child("items"))
         assert t.w > 0.0 && t.x + t.w <= r.x + r.w + 0.5
+        let last = rect(w, pane.child("tabs").child("items").index(if side == "request" { 5 } else { 3 }).child("tab"))
+        assert last.w > 0.0 && last.x + last.w <= r.x + r.w + 0.5
     }
     assert inside(w, s, main().child("told").child("text"))
+    }
+}
+
+test "a test gets its comparison from a menu, which is not cut off" {
+    let s = starter()
+    vein.update(mut s, .Resized { w: 1080.0, h: 560.0, focused: true }, 1)
+    vein.update(mut s, .AddCheck, 1)
+    let w = open(s)
+    let op = main().child("panes").child("request").index(5).child("table").index(0).child("op")
+    press(mut w, mut s, op.child("trigger").child("action"))
+    assert s.menu is .Check(0) && inside(w, s, op.child("menu").child("list").index(6).child("item"))
+    press(mut w, mut s, op.child("menu").child("list").index(5).child("item"))
+    assert s.menu is .None && s.ws.requests[0].checks[0].op is .Exists
+}
+
+test "the run dialog runs, stops and opens a request" {
+    let s = starter()
+    vein.update(mut s, .Resized { w: 1080.0, h: 560.0, focused: true }, 1)
+    let w = open(s)
+    chord(mut w, mut s, .Char { ch: 'r' }, ui.Mods { cmd: true })
+    let end = panel("run").child("end")
+    press(mut w, mut s, end.child("start"))
+    assert s.run.going && s.flights.len() == 1
+    s.finish(vein.Done { job: 1, request: 2, reply: vein.Reply { status: 500 } })
+    step(mut w, s)
+    press(mut w, mut s, end.child("stop"))
+    assert !s.run.going && s.flights.is_empty()
+    for name in ["state", "report", "done", "start"] { assert inside(w, s, end.child(name)) }
+    press(mut w, mut s, end.child("report"))
+    assert s.fx[s.fx.len() - 1] is .Copy(t) && t.contains("FAIL")
+    vein.update(mut s, .RunPick(3), 1)
+    step(mut w, s)
+    assert s.current == 3 && w.rect_of(panel("run")) is .None
 }
 
 test "a secret shows only when the user asks, and stays open while they type" {

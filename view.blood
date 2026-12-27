@@ -120,8 +120,8 @@ pub fn note(mut v: ui.View<Msg>, key: str, text: str, p: Palette) {
 /// How many parts one frame can have. A full screen of JSON with many matches needs a lot.
 pub const VIEW_CAPACITY: u64 = 32_768
 
-/// The box that turns a row on or off.
-priv fn tick(mut v: ui.View<Msg>, on: bool, p: Palette, move msg: Msg) {
+/// A box that turns something on or off. `what` is for screen readers.
+pub fn tick(mut v: ui.View<Msg>, on: bool, what: str, p: Palette, move msg: Msg) {
     let id = v.scope_id().child("on")
     let style = v.style(ui.Style {
         font: ui.Font.aligned(12.0, ui.FACE_BOLD, .Center), radius: 5.0, border_w: 1.0, pad: ui.Insets.xy(0.0, 1.0)
@@ -129,7 +129,7 @@ priv fn tick(mut v: ui.View<Msg>, on: bool, p: Palette, move msg: Msg) {
         color: .Some(rgb(0xffffff)), focus_for: id
     })
     v.button_box("on", if on { "✓" } else { " " }, .Fixed(20.0), .Fixed(20.0), style, move msg)
-    v.describe(if on { ui.CHECKED } else { 0 }, "Use this row")
+    v.describe(if on { ui.CHECKED } else { 0 }, what)
 }
 
 /// A table of names and values. The empty row at the end is for the next one.
@@ -145,7 +145,7 @@ pub fn pairs(mut v: ui.View<Msg>, rows: Vec<Pair>, table: Table, reveal: bool, p
             let real = i < rows.len()
             v.row_ix(i, ui.Box { gap: 6.0, align: .Center }) { mut v =>
                 if real {
-                    tick(mut v, rows[i].on, p, .Row { table, at: i, cell: .Toggle })
+                    tick(mut v, rows[i].on, "Use this row", p, .Row { table, at: i, cell: .Toggle })
                 } else { v.rect("on", ui.Box { w: .Fixed(20.0), h: .Fixed(20.0), style: blank }) }
                 field(mut v, "name", first, if real { rows[i].name.clone() } else { "" }, p, .Fill) { move t =>
                     .Row { table, at: i, cell: .Name(t) }
@@ -187,12 +187,14 @@ priv fn top_bar(mut v: ui.View<Msg>, s: State, r: Request, p: Palette) {
     }
 }
 
-/// A tab label with the number of rows in use.
-priv fn counted(name: str, rows: Vec<Pair>) -> str {
+/// A tab label with the number of rows in use. A narrow pane has no room for the number.
+priv fn counted(name: str, rows: Vec<Pair>, w: f32) -> str {
     let n: u64 = 0
     for p in rows { if p.on && !p.name.is_empty() { n += 1 } }
-    if n == 0 { name.clone() } else { "$name ($n)" }
+    numbered(name, n, w)
 }
+
+priv fn numbered(name: str, n: u64, w: f32) -> str { if n == 0 || w < 440.0 { name.clone() } else { "$name $n" } }
 
 priv fn request_pane(mut v: ui.View<Msg>, s: State, r: Request, p: Palette) {
     let w = s.pane_w()
@@ -213,7 +215,12 @@ priv fn request_pane(mut v: ui.View<Msg>, s: State, r: Request, p: Palette) {
                 ui.kit.button(mut v, "send", "Send", ui.kit.ButtonStyle { kind: .Primary }, p.kit, .Send)
             }
         }
-        let labels: Vec<str> = [counted("Params", r.params), counted("Headers", r.headers), "Auth", "Body", counted("Extract", r.saves)]
+        let tests: u64 = 0
+        for c in r.checks { if c.used() { tests += 1 } }
+        let labels: Vec<str> = [
+            counted("Params", r.params, w), counted("Headers", r.headers, w), "Auth", "Body", counted("Extract", r.saves, w)
+            numbered("Tests", tests, w)
+        ]
         ui.kit.tabs(mut v, "tabs", labels, s.tab, .Underline, p.kit) { i => .Tab(i) }
         v.col_ix(s.tab, ui.Box { h: .Fixed(s.content_h()), gap: 10.0 }) { mut v =>
             if s.tab == 0 { pairs(mut v, r.params, .Params, s.reveal, p, s.content_h()) }
@@ -223,6 +230,10 @@ priv fn request_pane(mut v: ui.View<Msg>, s: State, r: Request, p: Palette) {
             if s.tab == 4 {
                 note(mut v, "how", "Saves values of a good response, for use as {{variable}}.", p)
                 pairs(mut v, r.saves, .Saves, s.reveal, p, s.content_h() - 26.0)
+            }
+            if s.tab == 5 {
+                note(mut v, "how", "Checks each response: status, time, $$.data.id or header:Name.", p)
+                check_table(mut v, s, r.checks, p, s.content_h() - 26.0)
             }
         }
     }
@@ -321,20 +332,24 @@ priv fn reply_pane(mut v: ui.View<Msg>, s: State, p: Palette) {
     v.col("reply", ui.Box { w: .Fixed(s.pane_w()), h: .Fill, gap: 10.0 }) { mut v =>
         reply_bar(mut v, s, p)
         let count: u64 = if s.shown_reply() is .Some(r) { r.headers.len() } else { 0 }
+        let tests: Vec<Verdict> = if s.shown_reply() is .Some(r) { r.tests.clone() } else { [] }
         let sent = s.history.of(s.current)
         let labels: Vec<str> = [
-            "Body", if count == 0 { "Headers" } else { "Headers ($count)" }
-            if sent.is_empty() { "History" } else { "History (${sent.len()})" }
+            "Body", if count == 0 { "Headers" } else { "Headers $count" }
+            if tests.is_empty() { "Tests" } else { "Tests ${passed(tests)}/${tests.len()}" }
+            if sent.is_empty() { "History" } else { "History ${sent.len()}" }
         ]
         ui.kit.tabs(mut v, "tabs", labels, s.reply_tab, .Underline, p.kit) { i => .ReplyTab(i) }
         v.col_ix(s.reply_tab, ui.Box { h: .Fixed(s.content_h()), gap: 8.0 }) { mut v =>
-            if s.reply_tab == 2 { past_list(mut v, s, sent, p) } else if s.shown_reply() is .Some(r) {
+            if s.reply_tab == 3 { past_list(mut v, s, sent, p) } else if s.shown_reply() is .Some(r) {
                 if s.reply_tab == 0 {
                     find_bar(mut v, s, p)
                     let why = s.reply_note()
                     if !why.is_empty() { note(mut v, "why", why, p) }
                     draw_area(mut v, "text", "", s.reply, .Reply, s.reply_h(), p)
-                } else { reply_headers(mut v, r.headers, p, s.content_h()) }
+                } else if s.reply_tab == 1 { reply_headers(mut v, r.headers, p, s.content_h()) } else if !r.error.is_empty() {
+                    note(mut v, "none", "There was no response to test.", p)
+                } else { verdicts(mut v, r.tests, p, s.content_h()) }
             } else { no_reply(mut v, s, p) }
         }
     }
@@ -427,6 +442,7 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
         v.key(.Char { ch: 'l' }, cmd, .FocusUrl)
         v.key(.Char { ch: 'f' }, cmd, .FocusSearch)
         v.key(.Char { ch: 'i' }, cmd, .Open(.Import))
+        v.key(.Char { ch: 'r' }, cmd, .OpenRun(0))
         v.key(.Up, ui.Mods { opt: true }, .Shift(true))
         v.key(.Down, ui.Mods { opt: true }, .Shift(false))
         v.key(.Escape, ui.Mods {}, .Dismiss)

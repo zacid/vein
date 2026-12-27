@@ -310,7 +310,8 @@ priv fn Test.passes(t: Test, n: std.json.DocNode) -> bool {
     }
 }
 
-priv fn is_large(x: f64) -> bool { x > 9_007_199_254_740_992.0 || x < -9_007_199_254_740_992.0 }
+/// From here on, two whole numbers can be the same f64.
+pub fn is_large(x: f64) -> bool { x >= 9_007_199_254_740_992.0 || x <= -9_007_199_254_740_992.0 }
 
 /// Every value that `p` finds in `text`.
 pub fn Path.find(p: Path, text: str) -> Found fails { BadPath } {

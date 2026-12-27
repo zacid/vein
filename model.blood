@@ -53,6 +53,8 @@ pub struct Request {
     pub form: Vec<Pair> = []
     /// Values to save from the response: a variable name, and where to find its value.
     pub saves: Vec<Pair> = []
+    /// What the response must be like.
+    pub checks: Vec<Check> = []
 }
 
 /// A folder of requests. One with `parent: 0` is a collection.

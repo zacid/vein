@@ -1,0 +1,207 @@
+namespace vein
+
+priv fn reply() -> Reply {
+    Reply {
+        status: 200, ms: 120, size: 64, json: true, headers: [Pair { name: "Content-Type", value: "application/json" }, Pair { name: "X-A", value: "1" }]
+        text: "{\"id\": 7, \"name\": \"Ann\", \"ok\": true, \"none\": null, \"status\": \"open\", \"tags\": [\"red\", \"blue\"], \"big\": 9007199254740993}"
+    }
+}
+
+/// Whether one test holds, and what it says when it does not.
+priv fn says(what: str, op: Op, value: str) -> str {
+    let sc = Scope { vars: [Pair { name: "id", value: "7" }] }
+    let all = judge([Check { what: what.clone(), op, value: value.clone() }], reply(), mut sc)
+    if all[0].ok { "yes" } else { all[0].got.clone() }
+}
+
+test "tests that hold" {
+    let good: [(str, Op, str); 20] = [
+        ("status", .Is, "200"), (" Status ", .IsNot, "404"), ("time", .Less, "500"), ("size", .More, "10"), ("body", .Contains, "Ann")
+        ("header:x-a", .Is, "1"), ("Header: content-type", .Contains, "json"), ("header:Nope", .Missing, "")
+        ("$$.id", .Is, "7"), ("$$.id", .Is, "7.0"), ("$$.id", .Is, "{{id}}"), ("id", .Is, "7"), ("$$.ok", .Is, "true"), ("$$.none", .Is, "null")
+        ("$$.none", .Exists, ""), ("$$.nope", .Missing, ""), ("$$.status", .Is, "open"), ("$$.tags[*]", .Contains, "blue"), ("$$.tags", .Contains, "red")
+        ("$$.big", .Is, "9007199254740993"),
+    ]
+    for g in good { assert says(g.0, g.1, g.2) == "yes" }
+}
+
+test "tests that fail say what is there" {
+    assert says("status", .Is, "404") == "It is \"200\"."
+    assert says("$$.nope", .Is, "1") == "It is missing." && says("$$.nope", .Exists, "") == "It is missing."
+    assert says("$$.id", .Missing, "") == "It is \"7\"."
+    assert says("$$.name", .Less, "5").contains("not a number") && says("$$.id", .More, "x").contains("needs a number")
+    assert says("$$.id", .Is, "{{gone}}").contains("gone")
+    assert says("$$.[", .Is, "1") != "yes" && says("$$.id[", .Missing, "") != "yes"
+    // Two numbers that only look the same in an f64.
+    assert says("$$.big", .Is, "9007199254740992") != "yes"
+    // A missing value is not "something else".
+    assert says("$$.nope", .IsNot, "1") != "yes"
+}
+
+test "a half-filled or switched-off row is no test, and a variable keeps its name" {
+    let sc = Scope { vars: [Pair { name: "key", value: "s3cret" }] }
+    let all = judge([Check { value: "1" }, Check { what: "status", on: false }, Check { what: "$$.id", value: "{{key}}" }], reply(), mut sc)
+    assert all.len() == 1 && !all[0].ok && all[0].text == "$$.id is {{key}}" && !all[0].got.contains("s3cret")
+}
+
+test "Extract still reads a bare name from the body" {
+    assert saved_value("status", reply())? == "open" && saved_value("header:X-A", reply())? == "1"
+}
+
+priv fn act(mut s: State, move m: Msg) { update(mut s, move m, 1_000_000_000) }
+
+/// Answers the job that was sent last.
+priv fn reply_to(mut s: State, move r: Reply) {
+    let .Some(f) = (if s.flights.is_empty() { .None } else { .Some(s.flights[s.flights.len() - 1].clone()) }) else { assert false; return }
+    s.now_ns = 3_000_000_000
+    s.finish(Done { job: f.job, request: f.request, reply: move r })
+}
+
+test "tests go through the files and back" {
+    let w = Workspace.starter()
+    w.requests[0].checks = [Check { what: "$$.id", op: .Exists }, Check { what: "status", op: .IsNot, value: "500", on: false }]
+    w.name_files([])
+    let secrets: Map<str, str> = Map.new()
+    let files = w.to_files(mut secrets)
+    assert !files[2].text.contains("checks") && files[1].text.contains("\"checks\"")
+    let got = open_files(files, secrets)
+    assert got.bad.is_empty() && got.ws.requests[0].checks == w.requests[0].checks
+}
+
+test "the tests run on each reply, and again when they change" {
+    let s = State.new(Workspace.starter())
+    act(mut s, .Check { at: 0, cell: .What("status") })
+    act(mut s, .Check { at: 0, cell: .Value("201") })
+    // The empty row has nothing to switch off or remove.
+    act(mut s, .Check { at: 5, cell: .Toggle })
+    act(mut s, .Check { at: 5, cell: .Remove })
+    assert s.ws.requests[0].checks.len() == 1
+    act(mut s, .Send)
+    reply_to(mut s, reply())
+    assert s.shown_reply() is .Some(r) && r.tests.len() == 1 && !r.tests[0].ok
+    assert s.note == "1 of 1 test failed"
+    act(mut s, .Check { at: 0, cell: .Value("200") })
+    assert s.shown_reply() is .Some(q) && q.tests[0].ok && q.text.contains("Ann")
+    act(mut s, .Check { at: 0, cell: .Remove })
+    act(mut s, .AddCheck)
+    assert s.ws.requests[0].checks == [Check { what: "status", value: "200" }] && s.tab == 5
+}
+
+test "a run sends each request in order, and passes values on" {
+    let s = State.new(Workspace.starter())
+    act(mut s, .Row { table: .Saves, at: 0, cell: .Name("base_url") })
+    act(mut s, .Row { table: .Saves, at: 0, cell: .Value("$$.next") })
+    act(mut s, .OpenRun(0))
+    assert s.dialog is .Run(1) && s.run.items.len() == 3 && !s.run.going && s.fx.is_empty()
+    act(mut s, .RunStart)
+    act(mut s, .RunStart)
+    assert s.flights.len() == 1 && s.run.items[0].stage is .Going
+    reply_to(mut s, Reply { status: 200, ms: 5, json: true, text: "{\"next\":\"https://b.test\"}" })
+    assert s.run.items[0].stage is .Passed && s.flights.len() == 1 && s.flights[0].request == 3
+    assert s.fx[s.fx.len() - 1] is .Send(j) && j.req.url.starts_with("https://b.test/comments")
+    reply_to(mut s, Reply { status: 500, ms: 5 })
+    assert s.run.items[1].stage is .Failed && s.run.items[1].why == ["The status is 500 Internal Server Error."]
+    reply_to(mut s, Reply { error: "No server.\n\nmore" })
+    assert !s.run.going && s.flights.is_empty() && s.run.items[2].why == ["No server."]
+    assert s.run.summary() == "1 passed, 2 failed, 2.0 s"
+    let text = s.run.report()
+    assert text.contains("PASS  GET Get a todo  200  5 ms") && text.contains("FAIL  POST Create a post\n      No server.")
+    // The replies are there to look at.
+    act(mut s, .RunPick(3))
+    assert s.dialog is .None && s.current == 3 && s.shown_reply() is .Some(r) && r.status == 500
+}
+
+test "a test of the status decides about an error status" {
+    let s = State.new(Workspace.starter())
+    s.ws.requests[0].checks = [Check { what: "Status", value: "404" }]
+    s.ws.requests[1].checks = [Check { what: "time", op: .Less, value: "900" }]
+    act(mut s, .OpenRun(1))
+    act(mut s, .RunStart)
+    reply_to(mut s, Reply { status: 404 })
+    reply_to(mut s, Reply { status: 404 })
+    assert s.run.items[0].stage is .Passed && s.run.items[1].stage is .Failed && s.run.items[1].good == 1
+}
+
+test "a run stops at a failure when the user wants that" {
+    let s = State.new(Workspace.starter())
+    act(mut s, .OpenRun(0))
+    act(mut s, .RunStrict)
+    act(mut s, .RunStart)
+    reply_to(mut s, Reply { status: 500 })
+    assert !s.run.going && s.flights.is_empty() && s.run.items[1].stage is .Skipped && s.run.summary().contains("2 not sent")
+}
+
+test "requests that cannot be built fail, and a run of only those ends" {
+    let s = State.new(Workspace.starter())
+    s.ws.environments.clear()
+    s.ws.active_env = 0
+    s.ws.requests[1].url = "curl https://a.test"
+    act(mut s, .OpenRun(0))
+    act(mut s, .RunStart)
+    assert !s.run.going && s.flights.is_empty() && s.run.count(.Failed) == 3 && s.fx.is_empty()
+    assert s.run.items[0].why[0].contains("base_url") && s.run.items[1].why[0].contains("curl")
+}
+
+test "a value that Extract cannot find fails the request in a run" {
+    let s = State.new(Workspace.starter())
+    s.ws.requests[0].saves = [Pair { name: "token", value: "$$.token" }]
+    act(mut s, .OpenRun(0))
+    act(mut s, .RunStart)
+    reply_to(mut s, Reply { status: 200, json: true, text: "{}" })
+    assert s.run.items[0].stage is .Failed && s.run.items[0].why[0].contains("token")
+}
+
+test "nothing leaves a run hanging: stop, cancel, delete, and another environment" {
+    for how in 0..5u64 {
+        let s = State.new(Workspace.starter())
+        act(mut s, .OpenRun(0))
+        act(mut s, .RunStart)
+        let job = s.flights[0].job
+        act(mut s, .Open(.None))
+        if how == 0 { act(mut s, .RunStop) }
+        if how == 1 { act(mut s, .Cancel) }
+        if how == 2 { act(mut s, .Delete); act(mut s, .Delete) }
+        if how == 3 { act(mut s, .Open(.Folder(1))); act(mut s, .DeleteFolder); act(mut s, .DeleteFolder) }
+        if how == 4 {
+            act(mut s, .PickEnvironment(0))
+            reply_to(mut s, Reply { status: 200 })
+            assert s.note.contains("environment changed") && s.run.items[0].stage is .Passed
+        }
+        assert !s.run.going && s.flights.is_empty()
+        // The late reply changes nothing.
+        s.finish(Done { job, request: 2, reply: Reply { status: 200 } })
+        assert !s.run.going && s.flights.is_empty()
+    }
+}
+
+test "a run goes on with the dialog closed, and tells the result" {
+    let s = State.new(Workspace.starter())
+    act(mut s, .NewFolder(0))
+    let .Folder(other) = s.dialog else { assert false; return }
+    act(mut s, .OpenRun(1))
+    act(mut s, .RunStart)
+    act(mut s, .Open(.None))
+    // The busy run stays, whatever folder the user asks for.
+    act(mut s, .OpenRun(other))
+    assert s.dialog is .Run(1)
+    act(mut s, .Open(.None))
+    for _ in 0..3u64 { reply_to(mut s, Reply { status: 200 }) }
+    assert !s.run.going && s.note == "Getting started: 3 passed, 2.0 s"
+    // The result is still there, until the user runs another folder.
+    act(mut s, .OpenRun(1))
+    assert s.run.count(.Passed) == 3
+    act(mut s, .OpenRun(other))
+    assert s.run.items.is_empty() && !s.run.started
+    act(mut s, .RunStart)
+    assert !s.run.going
+}
+
+test "a folder runs what is below it, in the order of the sidebar" {
+    let s = State.new(Workspace.starter())
+    let inner = s.ws.add_folder(1, Folder { id: 0, name: "Inner", open: false })
+    let _ = s.ws.add(inner, Request { id: 0, name: "Deep", url: "https://a.test" })
+    act(mut s, .OpenRun(1))
+    assert s.run.items.len() == 4 && s.run.items[0].name == "Deep"
+    act(mut s, .OpenRun(inner))
+    assert s.run.items.len() == 1
+}

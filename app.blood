@@ -3,10 +3,10 @@
 namespace vein
 
 @derive(Copy, Eq, Show)
-pub enum Menu { None, Method, Environment }
+pub enum Menu { None, Method, Environment, Check(u64) }
 
 @derive(Copy, Eq, Show)
-pub enum Dialog { None, Variables, Folder(u64), Move(u64), Cookies, Import }
+pub enum Dialog { None, Variables, Folder(u64), Move(u64), Cookies, Import, Run(u64) }
 
 @derive(Copy, Eq, Show)
 pub enum Table { Params, Headers, Form, Saves, Vars, FolderVars }
@@ -55,6 +55,9 @@ pub enum Msg {
     PickBody(u64)
     Tidy
     Row { table: Table, at: u64, cell: Cell }
+    Check { at: u64, cell: CheckCell }
+    /// Adds a test of the status.
+    AddCheck
     Edit { pane: Pane, ev: AreaEvent }
     Pasted(str)
     Send
@@ -75,6 +78,13 @@ pub enum Msg {
     OpenPast(u64)
     GotPast { id: u64, text: str }
     ClearHistory
+    /// Opens the run dialog for this folder, or for the collection of the open request for `0`.
+    OpenRun(u64)
+    RunStart
+    RunStop
+    RunStrict
+    RunPick(u64)
+    CopyReport
     ImportPath(str)
     ImportFile
     ImportPick(str)
@@ -106,7 +116,7 @@ pub enum Fx {
 }
 
 /// A request on its way. `env` is the environment it was sent with.
-pub struct Flight { pub job: u64, pub request: u64, pub start_ns: u64, pub env: str, pub saves: Vec<Pair> }
+pub struct Flight { pub job: u64, pub request: u64, pub start_ns: u64, pub env: str, pub saves: Vec<Pair>, pub checks: Vec<Check> = [] }
 
 pub struct State {
     pub ws: Workspace
@@ -124,6 +134,9 @@ pub struct State {
     pub flights: Vec<Flight> = []
     /// The last reply of each request. The reply from the history that is open has the key `PAST`.
     pub replies: Map<u64, Reply> = Map.new()
+    pub run: Run = Run {}
+    /// Stop a run at the first request that fails.
+    pub run_strict: bool = false
     /// The open entry of the history, or `0` for the last reply.
     pub past: u64 = 0
     pub history: History = History {}
@@ -410,22 +423,43 @@ priv fn State.send(mut s: State, now_ns: u64) {
         s.take_curl(got.clone())
         return
     }
+    s.leave_past()
+    if (try s.launch(s.current, now_ns)) is .Err(e) {
+        s.replies.insert(s.current, Reply { error: e.why.clone() })
+        s.show_reply()
+    }
+}
+
+/// Puts request `id` on its way, and returns its job.
+pub fn State.launch(mut s: State, id: u64, now_ns: u64) -> u64 fails { Invalid } {
+    let .Some(at) = s.ws.find(id) else { fail Invalid { why: "This request was deleted." } }
+    let r = s.ws.requests[at].clone()
+    if is_curl(r.url) { fail Invalid { why: "The URL is a curl command. Open the request and press Send to import it." } }
     let own = r.auth.clone()
     r.auth = s.ws.auth_for(r.folder, own)
     let sc = s.scope(r.folder)
-    s.leave_past()
-    match try compose(r, mut sc) {
-        .Err(e) => {
-            s.replies.insert(s.current, Reply { error: e.why.clone() })
-            s.show_reply()
-        }
-        .Ok(req) => {
-            let job = s.next_job
-            s.next_job += 1
-            s.flights.push(Flight { job, request: s.current, start_ns: now_ns, env: s.ws.env_name(), saves: r.saves.clone() })
-            s.fx.push(.Send(Job { job, request: s.current, method: r.method.clone(), req, cookies: s.cookies.clone() }))
-        }
-    }
+    let req = compose(r, mut sc)?
+    let job = s.next_job
+    s.next_job += 1
+    s.flights.push(Flight { job, request: id, start_ns: now_ns, env: s.ws.env_name(), saves: r.saves.clone(), checks: r.checks.clone() })
+    s.fx.push(.Send(Job { job, request: id, method: r.method.clone(), req, cookies: s.cookies.clone() }))
+    job
+}
+
+/// Runs tests of request `id` on `r`.
+priv fn State.judged(s: State, id: u64, checks: Vec<Check>, r: Reply) -> Vec<Verdict> {
+    if !r.error.is_empty() { return [] }
+    let sc = s.scope(if s.ws.find(id) is .Some(i) { s.ws.requests[i].folder } else { 0 })
+    judge(checks, r, mut sc)
+}
+
+/// Tests the reply on screen again, such as after the user changed the tests.
+priv fn State.judge_again(mut s: State) {
+    let .Some(r) = s.request() else { return }
+    let key = if s.past == 0 { s.current } else { PAST }
+    let .Some(reply) = s.replies.remove(key) else { return }
+    reply.tests = s.judged(r.id, r.checks, reply)
+    s.replies.insert(key, move reply)
 }
 
 /// Files a finished job. A cancelled job has no flight, so its late reply is dropped.
@@ -438,7 +472,11 @@ pub fn State.finish(mut s: State, move d: Done) {
     let id = d.request
     let now = s.wall_ns / 1_000_000_000
     for g in d.reply.cookies { take_cookies(mut s.cookies, g, now) }
-    if d.reply.error.is_empty() && d.reply.status < 400 { s.take_values(f, d.reply) }
+    // The tests come before Extract, so they see the values that the request was sent with.
+    d.reply.tests = s.judged(id, f.checks, d.reply)
+    let lost: str = if d.reply.error.is_empty() && d.reply.status < 400 { s.take_values(f, d.reply) } else { "" }
+    let failed = d.reply.tests.len() - passed(d.reply.tests)
+    if failed > 0 && lost.is_empty() { s.note = "$failed of ${count(d.reply.tests.len(), "test")} failed" }
     // A request that is gone needs no history.
     if s.ws.find(id) is .Some(_) {
         let r = d.reply
@@ -452,22 +490,24 @@ pub fn State.finish(mut s: State, move d: Done) {
         if !gone.is_empty() { s.fx.push(.DropPast(gone)) }
     }
     s.dirty = true
+    if s.run.going && s.run.job == f.job { s.run_took(f.checks, d.reply, lost, s.now_ns) }
     s.replies.insert(id, move d.reply)
     if id == s.current && s.past == 0 { s.show_reply() }
 }
 
-/// Runs the rules of the Extract tab.
-priv fn State.take_values(mut s: State, f: Flight, r: Reply) {
+/// Runs the rules of the Extract tab. Returns what went wrong, or `""`.
+priv fn State.take_values(mut s: State, f: Flight, r: Reply) -> str {
     let done: Vec<str> = []
     for rule in f.saves {
         let name = rule.name.trim()
         if !rule.on || name.is_empty() { continue }
         match try saved_value(rule.value, r) {
             .Ok(v) => { put_saved(mut s.saved, f.env, name, v); done.push(name) }
-            .Err(e) => { s.note = "\"$name\" was not saved. ${e.why}"; return }
+            .Err(e) => { s.note = "\"$name\" was not saved. ${e.why}"; return s.note.clone() }
         }
     }
     if !done.is_empty() { s.note = "Saved ${std.text.join(done, ", ")}" }
+    ""
 }
 
 priv fn State.take_curl(mut s: State, move got: Request) {
@@ -546,6 +586,7 @@ priv fn State.forget(mut s: State, ids: Vec<u64>) {
     if !gone.is_empty() { s.fx.push(.DropPast(gone)) }
     for id in ids { let _ = s.replies.remove(id) }
     s.flights = s.flights.filter { f => !ids.contains(f.request) }
+    s.run_check(s.now_ns)
     s.dirty = true
 }
 
@@ -703,6 +744,17 @@ pub fn update(mut s: State, move msg: Msg, now_ns: u64) {
             .Vars => if s.open_env() is .Some(i) { s.reveal = s.reveal || types_secret(s.ws.environments[i].vars, at, cell); edit_rows(mut s.ws.environments[i].vars, at, cell); s.dirty = true }
             .FolderVars => if s.dialog_folder() is .Some(i) { s.reveal = s.reveal || types_secret(s.ws.folders[i].vars, at, cell); edit_rows(mut s.ws.folders[i].vars, at, cell); s.dirty = true }
         }
+        .Check { at, cell } => {
+            s.change { mut r => edit_checks(mut r.checks, at, cell) }
+            s.judge_again()
+        }
+        .AddCheck => {
+            let status: u64 = 200
+            if s.shown_reply() is .Some(r) && r.status > 0 { status = r.status }
+            s.change { mut r => r.checks.push(Check { what: "status", value: "$status" }) }
+            s.tab = 5
+            s.judge_again()
+        }
         .Edit { pane, ev } => s.area(pane, ev)
         .Pasted(t) => if s.body.insert(t) is .Changed { s.keep_body() }
         .Send => s.send(now_ns)
@@ -710,6 +762,7 @@ pub fn update(mut s: State, move msg: Msg, now_ns: u64) {
             for i in 0..s.flights.len() {
                 if s.flights[i].request == s.current { let _ = try s.flights.remove(i); break }
             }
+            s.run_check(now_ns)
         }
         .CopyReply => if s.shown_reply() is .Some(r) {
             // With a filter, the user wants what the filter shows.
@@ -795,6 +848,7 @@ pub fn update(mut s: State, move msg: Msg, now_ns: u64) {
                     headers: p.headers.clone(), text, json: p.json, note: p.note.clone()
                 })
                 s.past = if newest { 0 } else { id }
+                s.judge_again()
                 s.show_reply()
                 return
             }
@@ -805,6 +859,33 @@ pub fn update(mut s: State, move msg: Msg, now_ns: u64) {
             s.leave_past()
             s.dirty = true
         }
+        .OpenRun(at) => {
+            let id = at
+            // The last folder of the chain is the collection.
+            if id == 0 { for f in s.ws.chain(s.home()) { id = f } }
+            // One run at a time, so the dialog shows the one that is busy.
+            if s.run.going { id = s.run.folder } else {
+                if s.ws.find_folder(id) is .None { return }
+                if s.run.folder != id || !s.run.started { s.run_list(id) }
+            }
+            s.dialog = .Run(id)
+            s.reveal = false
+        }
+        .RunStart => s.run_start(now_ns)
+        .RunStop => {
+            let job = s.run.job
+            s.flights = s.flights.filter { f => f.job != job }
+            s.run_end(now_ns, "")
+        }
+        .RunStrict => s.run_strict = !s.run_strict
+        .RunPick(id) => if s.ws.find(id) is .Some(_) {
+            s.dialog = .None
+            s.filter = ""
+            s.open(id)
+            s.reveal(id)
+            s.reply_tab = if s.shown_reply() is .Some(r) && !r.tests.is_empty() { 2 } else { 0 }
+        }
+        .CopyReport => { s.fx.push(.Copy(s.run.report())); s.note = "Report copied" }
         .ImportPath(t) => s.import_path = t
         .ImportFile => s.fx.push(.ReadFile(s.import_path.trim().replace("\"", "")))
         .ImportPick(path) => { s.import_path = path.clone(); s.fx.push(.ReadFile(path)) }

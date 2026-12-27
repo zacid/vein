@@ -87,6 +87,7 @@ pub fn main() -> u8 {
                 }, { _, s, mut v => draw(s, mut v) }, { mut s, move m, mut cmds =>
                     s.wall_ns = std.time.wall_ns()
                     s.seed = random()
+                    s.now_ns = std.perf.now_ns()
                     if m is .Poll {
                         while done.try_recv() is .Ok(got) { s.finish(move got) }
                     }
